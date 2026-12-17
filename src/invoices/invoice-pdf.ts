@@ -40,10 +40,13 @@ export function invoicePdf(invoice: InvoicePdfData, taxLabel: string, logo: Buff
     const accent = '#005D74';
     const dark = '#61666A';
     const bottom = () => pdf.page.height - pdf.page.margins.bottom;
-    function image(buffer: Buffer | null, x: number, y: number, size: number, label: string): boolean {
+    function image(buffer: Buffer | null, x: number, y: number, size: number, label: string, centered = false): boolean {
       if (!buffer) return false;
       try {
-        pdf.image(buffer, x, y, { fit: [size, size] });
+        pdf.image(buffer, x, y, {
+          fit: [size, size],
+          ...(centered ? { align: 'center', valign: 'center' } : {}),
+        });
         return true;
       } catch {
         logger.warn(`No se pudo renderizar ${label} de la factura administrativa ${invoice.number}.`);
@@ -54,9 +57,8 @@ export function invoicePdf(invoice: InvoicePdfData, taxLabel: string, logo: Buff
     pdf.rect(left, 42, width, 4).fill(primary);
     const start = 64;
     const hasLogo = image(logo, left, start, 76, 'el logo');
-    const hasSeal = image(seal, left + width - 62, start, 62, 'el sello');
     const identityLeft = left + (hasLogo ? 94 : 0);
-    const identityWidth = width - (hasLogo ? 94 : 0) - (hasSeal ? 80 : 0);
+    const identityWidth = width - (hasLogo ? 94 : 0);
     const business = val(invoice.workshop.tradeName);
     const legal = val(invoice.workshop.legalName);
     pdf.fillColor(accent).font('Helvetica-Bold').fontSize(18).text(business || legal || val(invoice.workshop.workshopName) || 'Sastrería',
@@ -69,7 +71,7 @@ export function invoicePdf(invoice: InvoicePdfData, taxLabel: string, logo: Buff
       val(invoice.workshop.email) && `Correo: ${val(invoice.workshop.email)}`,
     ].filter(Boolean);
     if (companyInfo.length) pdf.text(companyInfo.join('\n'), identityLeft, pdf.y + 6, { width: identityWidth, lineGap: 3 });
-    pdf.y = Math.max(pdf.y + 20, start + (hasLogo ? 88 : hasSeal ? 74 : 0));
+    pdf.y = Math.max(pdf.y + 20, start + (hasLogo ? 88 : 0));
     const documentY = pdf.y;
     const number = `FA-${String(invoice.number).padStart(6, '0')}`;
     const state = invoiceDisplayLabels[invoice.displayStatus];
@@ -83,7 +85,6 @@ export function invoicePdf(invoice: InvoicePdfData, taxLabel: string, logo: Buff
       left, documentY + 47, { width },
     );
     pdf.fontSize(8).text(taxLabel, left, pdf.y + 4, { width });
-    pdf.fontSize(7).text('NO CONSTITUYE UN COMPROBANTE FISCAL AUTORIZADO POR LA DGII', left, pdf.y + 5, { width });
     pdf.y += 18;
     const customer = [
       val(invoice.customer.name), val(invoice.customer.phone), val(invoice.customer.email), val(invoice.customer.address),
@@ -145,6 +146,7 @@ export function invoicePdf(invoice: InvoicePdfData, taxLabel: string, logo: Buff
     pdf.y = totalY + 10;
     pdf.fillColor('#ffffff').font('Helvetica-Bold');
     totalLine('TOTAL GENERAL', price(invoice.totalCents));
+    image(seal, left + 24, totalY - 20, 72, 'el sello', true);
     pdf.y = totalY + 45;
     pdf.fillColor(dark).font('Helvetica').fontSize(9);
     if (invoice.balanceCents !== null) {

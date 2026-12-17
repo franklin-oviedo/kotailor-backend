@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { Database } from '../database/database.js';
 import { queryPage } from '../database/pagination.js';
 import { renderThermalTicket } from '../documents/thermal-ticket.js';
+import { orderInvoiceEligible } from '../orders/invoice-eligibility.js';
 import { taxSettingsSchema } from '../orders/orders.schema.js';
 import { invoicePdf } from './invoice-pdf.js';
 import { invoiceCollectionFields, invoiceCollectionJoin, invoiceDisplayLabels, type InvoiceDisplayStatus } from './invoice-collection.js';
@@ -165,11 +166,10 @@ export class InvoicesService {
     const invoice = await this.detail(workshopId, userId, invoiceId);
     if (invoice.status === InvoiceStatus.Draft) throw new NotFoundException('Invoice ticket is not available for drafts');
     const assets = await this.database.pool.query<{
-      logo: Buffer | null; seal: Buffer | null; logoMime: string | null; sealMime: string | null;
+      logo: Buffer | null; logoMime: string | null;
       issuedAt: Date | null; userName: string;
     }>(
       `SELECT i.workshop_logo_bytes AS logo, i.workshop_logo_mime_type AS "logoMime",
-              i.workshop_seal_bytes AS seal, i.workshop_seal_mime_type AS "sealMime",
               i.issued_at AS "issuedAt", u.display_name AS "userName"
        FROM administrative_invoices i
        LEFT JOIN administrative_invoice_revisions r
@@ -178,18 +178,17 @@ export class InvoicesService {
        WHERE i.workshop_id = $1 AND i.id = $2`, [workshopId, invoiceId],
     );
     if (!assets.rowCount) throw new NotFoundException('Invoice not found');
-    const { logo, logoMime, seal, sealMime, issuedAt, userName } = assets.rows[0];
+    const { logo, logoMime, issuedAt, userName } = assets.rows[0];
     const formatter = new Intl.NumberFormat('es-DO', { style: 'currency', currency: 'DOP' });
     const quantity = new Intl.NumberFormat('es-DO', { maximumFractionDigits: 3 });
     const money = (cents: number | null) => cents === null ? 'Sin calcular' : formatter.format(cents / 100);
     const discount = invoice.lines.reduce((sum, line) => sum + line.discountCents, 0);
     return renderThermalTicket({
+      kind: 'invoice',
       title: 'Factura administrativa', number: `FA-${String(invoice.number).padStart(6, '0')}`,
       documentDate: invoice.issueDate, date: issuedAt ?? invoice.createdAt, user: userName,
       business: invoice.workshop, customer: invoice.customer,
       logo: logo && logoMime ? { bytes: logo, mime: logoMime } : null,
-      seal: seal && sealMime ? { bytes: seal, mime: sealMime } : null,
-      status: invoiceDisplayLabels[invoice.displayStatus].toLocaleUpperCase('es-DO'),
       lines: invoice.lines.map((line) => ({
         description: line.description, quantity: quantity.format(line.quantityMilli / 1000),
         price: money(line.unitPriceCents), amount: money(line.subtotalCents + line.discountCents),
@@ -204,8 +203,7 @@ export class InvoicesService {
           { label: 'Monto pendiente', value: money(invoice.balanceCents) },
         ]),
       ],
-      notes: [invoice.notes, invoice.terms, invoice.voidReason ? `Motivo de anulación: ${invoice.voidReason}` : '',
-        'NO CONSTITUYE UN COMPROBANTE FISCAL AUTORIZADO POR LA DGII'],
+      notes: [invoice.notes, invoice.terms, invoice.voidReason ? `Motivo de anulación: ${invoice.voidReason}` : ''],
       qrUrl,
     });
   }
@@ -244,22 +242,27 @@ export class InvoicesService {
 
       if (input.source === 'order') {
         const order = await client.query<{
-          id: string; customerId: string; customerName: string; catalogName: string; subtotalCents: string;
+          id: string; customerId: string; customerName: string; catalogName: string; subtotalCents: string; quantity: number;
           taxTreatment: InvoiceTaxTreatment; taxBasisPoints: number | null;
         }>(
-          `SELECT id, customer_id AS "customerId", customer_name AS "customerName", catalog_name AS "catalogName",
+          `SELECT id, customer_id AS "customerId", customer_name AS "customerName", catalog_name AS "catalogName", quantity,
                   subtotal_cents AS "subtotalCents", tax_treatment AS "taxTreatment", tax_basis_points AS "taxBasisPoints"
            FROM workshop_orders WHERE workshop_id = $1 AND id = $2 FOR UPDATE`,
           [workshopId, input.orderId],
         );
         if (!order.rowCount) throw new NotFoundException('Order not found');
+        const eligibility = await client.query<{ eligible: boolean }>(
+          `SELECT ${orderInvoiceEligible} AS eligible FROM workshop_orders o WHERE o.workshop_id = $1 AND o.id = $2`,
+          [workshopId, input.orderId],
+        );
+        if (!eligibility.rows[0].eligible) throw new ConflictException('Order is already paid or has no balance');
         orderId = order.rows[0].id;
         customerId = order.rows[0].customerId;
         const profile = await this.customerSnapshot(client, workshopId, customerId);
         customer = profile;
         lines = [{
-          description: order.rows[0].catalogName, quantityMilli: 1000,
-          unitPriceCents: Number(order.rows[0].subtotalCents), discountCents: 0,
+          description: order.rows[0].catalogName, quantityMilli: order.rows[0].quantity * 1000,
+          unitPriceCents: Number(order.rows[0].subtotalCents) / order.rows[0].quantity, discountCents: 0,
           taxTreatment: order.rows[0].taxTreatment,
         }];
         hasTax = order.rows[0].taxTreatment === InvoiceTaxTreatment.Taxable;

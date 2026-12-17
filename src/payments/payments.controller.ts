@@ -34,10 +34,7 @@ export class PaymentsController {
 @Controller('workshops/:workshopId/payments')
 @UseGuards(SessionGuard)
 export class WorkshopPaymentsController {
-  constructor(
-    @Inject(PaymentsService) private readonly payments: PaymentsService,
-    @Inject(CONFIGURATION) private readonly config: Configuration,
-  ) {}
+  constructor(@Inject(PaymentsService) private readonly payments: PaymentsService) {}
 
   @Get(':paymentId/ticket')
   @Header('Cache-Control', 'no-store')
@@ -45,8 +42,7 @@ export class WorkshopPaymentsController {
   @Header('Content-Security-Policy', thermalTicketCsp)
   ticket(@Req() request: Request, @Param('workshopId', ParseUUIDPipe) workshopId: string,
     @Param('paymentId', ParseUUIDPipe) paymentId: string) {
-    const url = new URL(`/api/workshops/${workshopId}/payments/${paymentId}/ticket`, this.config.frontendOrigin);
-    return this.payments.ticket(workshopId, request.session.userId!, paymentId, url.href);
+    return this.payments.ticket(workshopId, request.session.userId!, paymentId);
   }
 
   @Get('order-receivables')

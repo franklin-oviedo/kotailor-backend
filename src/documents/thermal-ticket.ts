@@ -3,16 +3,15 @@ import QRCode from 'qrcode';
 
 type Field = { label: string; value: string };
 export interface ThermalTicket {
+  kind: 'invoice' | 'receipt';
   title: string;
   number: string;
-  date: Date;
+  date: Date | string;
   documentDate?: string;
   user: string;
   business: Record<string, unknown>;
   customer: Record<string, unknown>;
   logo: { mime: string; bytes: Buffer } | null;
-  seal: { mime: string; bytes: Buffer } | null;
-  status?: string;
   facts?: Field[];
   lines?: { description: string; quantity: string; price: string; amount: string }[];
   totals: (Field & { emphasis?: boolean })[];
@@ -34,7 +33,6 @@ h1{font-size:1.35em;color:var(--secondary);line-height:1.2;margin-bottom:2mm}
 h2{font-size:.92em;color:var(--secondary);margin-bottom:1mm}
 header p{font-size:.88em;margin-top:.5mm}
 .document-number{font-size:1.05em;letter-spacing:.04em}
-.status{display:inline-block;background:var(--secondary);color:white;border:1px solid var(--secondary);border-radius:4px;padding:1mm 2mm;margin:2mm 0;font-size:.88em}
 section,footer{margin-top:2mm;padding-top:2mm;border-top:1px dashed currentColor}
 ul,ol{list-style:none;padding:0}
 li{margin-top:1mm}
@@ -53,7 +51,6 @@ dd{text-align:right;font-variant-numeric:tabular-nums}
   .controls{display:none}
   .ticket{margin:0 auto;border-color:#000}
   h1,h2{color:#000}
-  .status{background:white;color:#000;border-color:#000}
   .brand{filter:grayscale(1)}
   .emphasis{background:white;color:#000;border-color:#000;border-block:1px solid #000}
   h1,h2{break-after:avoid}
@@ -79,9 +76,18 @@ export async function renderThermalTicket(ticket: ThermalTicket): Promise<string
   const legalName = text(business.legalName);
   const rnc = text(business.rnc);
   const document = text(customer.documentNumber);
-  const documentDate = ticket.documentDate ? new Date(`${ticket.documentDate}T12:00:00-04:00`) : ticket.date;
-  const date = dateFormat.format(documentDate);
-  const qr = await QRCode.toDataURL(ticket.qrUrl ?? `${ticket.number}\n${date}`, { errorCorrectionLevel: 'M', scale: 6, margin: 4 });
+  const date = ticket.date instanceof Date ? ticket.date : new Date(ticket.date);
+  if (Number.isNaN(date.getTime())) throw new Error('Invalid ticket timestamp');
+  const documentDate = ticket.documentDate ? new Date(`${ticket.documentDate}T12:00:00-04:00`) : date;
+  if (Number.isNaN(documentDate.getTime())) throw new Error('Invalid ticket document date');
+  const formattedDate = dateFormat.format(documentDate);
+  const qr = ticket.kind === 'invoice'
+    ? await QRCode.toDataURL(ticket.qrUrl ?? `${ticket.number}\n${date.toString()}`, { errorCorrectionLevel: 'M', scale: 6, margin: 4 })
+    : null;
+  const notes = ticket.notes?.filter(Boolean).map((note) => `<p class="note">${escape(note)}</p>`).join('') ?? '';
+  const totalRow = (item: ThermalTicket['totals'][number]) =>
+    `<div${item.emphasis ? ' class="emphasis"' : ''}>${field(item)}</div>`;
+  const totals = `<dl class="totals">${ticket.totals.map(totalRow).join('')}</dl>`;
   return `<!doctype html>
 <html lang="es-DO"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escape(`${ticket.title} ${ticket.number}`)}</title><style>${css}</style></head>
@@ -91,19 +97,15 @@ export async function renderThermalTicket(ticket: ThermalTicket): Promise<string
 ${paragraphs([legalName && `Razón social: ${legalName}`, rnc && `RNC: ${rnc}`,
     text(business.fiscalAddress) && `Dirección fiscal: ${text(business.fiscalAddress)}`,
     text(business.phone) && `Teléfono: ${text(business.phone)}`, text(business.email) && `Correo: ${text(business.email)}`])}
-${image(ticket.seal, 'Sello de la sastrería')}
 <section class="center"><h2>${escape(ticket.title)}</h2><p class="document-number"><strong>${escape(ticket.number)}</strong></p>
-${ticket.status ? `<p class="status">Estado: <strong>${escape(ticket.status)}</strong></p>` : ''}
-<p>${escape(date)} · ${escape(timeFormat.format(ticket.date))}</p><p>Usuario: ${escape(ticket.user)}</p></section></header>
+<p>${escape(formattedDate)} · ${escape(timeFormat.format(date))}</p><p>Usuario: ${escape(ticket.user)}</p></section></header>
 <section><h2>Cliente</h2>${paragraphs([text(customer.name), text(customer.phone), text(customer.email), text(customer.address),
     document && `${text(customer.documentKind).toLowerCase() === 'rnc' ? 'RNC' : 'Documento'}: ${document}`])}</section>
 ${ticket.facts?.length ? `<section><dl>${ticket.facts.map((item) => `<div>${field(item)}</div>`).join('')}</dl></section>` : ''}
 ${ticket.lines?.length ? `<section><h2>Detalle</h2><ol>${ticket.lines.map((line) => `<li class="concept">
 <strong>${escape(line.description)}</strong><div class="line-data">
 <span>Cant.: ${escape(line.quantity)} × ${escape(line.price)}</span><span>Importe: ${escape(line.amount)}</span></div></li>`).join('')}</ol></section>` : ''}
-<section><dl class="totals">${ticket.totals.map((item) => `<div${item.emphasis ? ' class="emphasis"' : ''}>${field(item)}</div>`).join('')}</dl></section>
-<footer class="center">
-${ticket.notes?.filter(Boolean).map((note) => `<p class="note">${escape(note)}</p>`).join('') ?? ''}
-<figure><img class="qr" src="${qr}" alt="Código QR de referencia del documento"></figure></footer></main>
+<section>${totals}</section>
+${notes || qr ? `<footer class="center">${notes}${qr ? `<figure><img class="qr" src="${qr}" alt="Código QR de referencia del documento"></figure>` : ''}</footer>` : ''}</main>
 <script>${printScript}</script></body></html>`;
 }

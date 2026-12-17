@@ -44,6 +44,7 @@ export const orderSchema = z.strictObject({
   customerId: z.uuid(),
   catalogId: z.uuid(),
   catalogRevision: z.number().int().min(1),
+  quantity: z.number().int().min(1).max(1000000).optional(),
   subtotalCents: z.number().int().min(0).max(99999999999),
   expectedTaxBasisPoints: z.number().int().min(0).max(10000).nullable(),
   measurementIds: z.array(z.uuid()).max(4).refine((ids) => new Set(ids).size === ids.length),

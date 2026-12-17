@@ -9,7 +9,7 @@ const tagBytes = 16;
 
 @Injectable()
 export class CalendarTokenCipher {
-  constructor(@Inject(CONFIGURATION) private readonly config: Configuration) {}
+  constructor(@Inject(CONFIGURATION) private readonly config: Pick<Configuration, 'calendar'>) {}
 
   encrypt(workshopId: string, token: string): Buffer {
     const key = this.key(workshopId);

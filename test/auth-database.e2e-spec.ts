@@ -240,6 +240,37 @@ databaseSuite('Google session with PostgreSQL', () => {
     await browser.post('/api/auth/logout').set('Origin', config.frontendOrigin).expect(204);
   });
 
+  it('creates laundry services and orders without body measurements', async () => {
+    const browser = request.agent(app.getHttpServer());
+    await browser.get('/api/auth/google').expect(302);
+    await browser.get('/api/auth/google/callback?state=test-state&code=test-code').expect(302);
+    const me = await browser.get('/api/auth/me').expect(200);
+    const workshop = (await database.pool.query("INSERT INTO workshops (name) VALUES ('Laundry test') RETURNING id")).rows[0].id;
+    workshopIds.push(workshop);
+    await database.pool.query("INSERT INTO workshop_memberships (workshop_id, user_id, role) VALUES ($1, $2, 'owner')",
+      [workshop, me.body.user.id]);
+    const customer = (await database.pool.query(
+      "INSERT INTO customers (workshop_id, name, phone, kind) VALUES ($1, 'Laundry customer', '8095550100', 'person') RETURNING id",
+      [workshop],
+    )).rows[0].id;
+    const url = `/api/workshops/${workshop}/catalog`;
+    const item = { name: 'Lavado', category: 'laundry', basePriceCents: 50000,
+      taxTreatment: 'exempt', measurementGarments: [], instructions: '' };
+    await browser.post(url).set('Origin', config.frontendOrigin)
+      .send({ ...item, measurementGarments: ['shirts'] }).expect(400);
+    const saved = await browser.post(url).set('Origin', config.frontendOrigin).send(item).expect(201);
+    await browser.patch(`${url}/${saved.body.id}`).set('Origin', config.frontendOrigin)
+      .send({ ...item, revision: 1, measurementGarments: ['shirts'] }).expect(400);
+    expect((await browser.get(url).expect(200)).body.items).toContainEqual(expect.objectContaining(item));
+    const order = await browser.post(`/api/workshops/${workshop}/orders`).set('Origin', config.frontendOrigin).send({
+      requestId: randomUUID(), customerId: customer, catalogId: saved.body.id, catalogRevision: 1,
+      subtotalCents: 50000, expectedTaxBasisPoints: 0, measurementIds: [],
+      deliveryLocal: '2026-11-18T15:00', responsibleId: null,
+    }).expect(201);
+    const detail = await browser.get(`/api/workshops/${workshop}/orders/${order.body.id}`).expect(200);
+    expect(detail.body).toMatchObject({ catalogName: 'Lavado', measurementSnapshots: [] });
+  });
+
   it('creates tenant-isolated orders with immutable measurements and explicit tax state', async () => {
     const browser = request.agent(app.getHttpServer());
     await browser.get('/api/auth/google').expect(302);
@@ -298,6 +329,12 @@ databaseSuite('Google session with PostgreSQL', () => {
       .send({ ...order, measurementIds: [measurement.rows[0].id, randomUUID()] }).expect(400);
     await browser.post(url).set('Origin', config.frontendOrigin)
       .send({ ...order, deliveryLocal: '2026-02-30T15:00' }).expect(400);
+    for (const quantity of [0, -1, 1.5, 1_000_001]) {
+      await browser.post(url).set('Origin', config.frontendOrigin)
+        .send({ ...order, quantity }).expect(400);
+    }
+    await browser.post(url).set('Origin', config.frontendOrigin)
+      .send({ ...order, quantity: 3 }).expect(400);
     const first = await browser.post(url).set('Origin', config.frontendOrigin).send(order).expect(201);
     expect(first.body.number).toBe(1);
     expect((await database.pool.query('SELECT responsible_id FROM workshop_orders WHERE id = $1', [first.body.id]))
@@ -310,7 +347,7 @@ databaseSuite('Google session with PostgreSQL', () => {
       [catalog.rows[0].id, 'Changed template']);
     const detail = await browser.get(`${url}/${first.body.id}`).expect(200);
     expect(detail.body).toMatchObject({
-      catalogName: 'Test garment', subtotalCents: 10001, taxCents: null, taxBasisPoints: null,
+      catalogName: 'Test garment', quantity: 1, subtotalCents: 10001, taxCents: null, taxBasisPoints: null,
       deliveryLocal: '2026-11-18T15:00', responsibleName: 'Integration test',
     });
     expect(detail.body.measurementSnapshots[0].measurements).toEqual({ waistWidth: 42 });
@@ -372,11 +409,13 @@ databaseSuite('Google session with PostgreSQL', () => {
     await browser.put(settingsUrl).set('Origin', config.frontendOrigin).send({ itbisBasisPoints: 1800 }).expect(200);
     const secondOrder = { ...order, requestId: randomUUID(), catalogRevision: 2, responsibleId: null };
     await browser.post(url).set('Origin', config.frontendOrigin).send(secondOrder).expect(409);
-    const second = await browser.post(url).set('Origin', config.frontendOrigin)
-      .send({ ...secondOrder, expectedTaxBasisPoints: 1800, subtotalCents: 10003 }).expect(201);
+    const multiOrder = { ...secondOrder, expectedTaxBasisPoints: 1800, quantity: 3, subtotalCents: 10002 };
+    const second = await browser.post(url).set('Origin', config.frontendOrigin).send(multiOrder).expect(201);
+    expect((await browser.post(url).set('Origin', config.frontendOrigin).send(multiOrder).expect(201)).body)
+      .toEqual(second.body);
     expect(second.body.number).toBe(2);
     const taxed = await browser.get(`${url}/${second.body.id}`).expect(200);
-    expect(taxed.body.taxCents).toBe(1801);
+    expect(taxed.body).toMatchObject({ quantity: 3, subtotalCents: 10002, taxCents: 1800 });
     expect((await browser.get(url).query({ search: 'OT-0002' }).expect(200)).body.orders).toHaveLength(1);
     const filtered = await browser.get(url).query({ filter: 'ready' }).expect(200);
     expect(filtered.body.orders).toHaveLength(0);

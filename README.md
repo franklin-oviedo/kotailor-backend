@@ -47,15 +47,20 @@ No se crean clientes de ejemplo automáticamente. La ficha permite guardar
 versiones verificadas de medidas en centímetros para pantalón de damas, camisas,
 chaquetas y vestidos. Cada versión registra al usuario verificador y conserva
 las anteriores por prenda. Todos los miembros del taller pueden verificar.
-El catálogo de `/prendas` permite buscar, crear y editar prendas o servicios para el
+El catálogo de `/servicios` permite buscar, crear y editar servicios para el
 taller, con precio en centavos de DOP, clasificación tributaria y plantillas de
 medidas. Todos los miembros pueden crear entradas. El sistema no determina la
 clasificación fiscal, calcula impuestos ni emite comprobantes; el taller debe
 confirmar el tratamiento aplicable. Los cambios concurrentes se rechazan para
-evitar sobrescrituras.
+evitar sobrescrituras. La categoría de lavandería no admite plantillas de medidas
+corporales; la ruta anterior `/prendas` redirige a `/servicios`.
 
 En `/ordenes` se pueden crear y consultar órdenes con un cliente, una entrada
 del catálogo y una versión verificada por cada plantilla de medidas requerida.
+Cada orden admite una cantidad entera de 1 a 1.000.000; el subtotal es el
+precio unitario en centavos multiplicado por esa cantidad. Las órdenes
+históricas conservan su importe y cantidad 1. Las solicitudes antiguas que
+omiten `quantity` también conservan cantidad 1.
 Se conserva una copia de las medidas, del precio y de la tasa utilizada. El
 propietario puede configurar la tasa de ITBIS del taller; los demás miembros
 no pueden modificarla. Si no está configurada para una orden gravada, se
@@ -140,6 +145,11 @@ Propietarios y encargados pueden crear borradores manuales o desde una orden,
 editar borradores con control de versión, emitirlos o anularlos con motivo.
 Los números anulados nunca se reutilizan y cada orden conserva como máximo una
 factura activa.
+`GET /api/workshops/:workshopId/orders?invoiceEligible=true` filtra antes de
+paginar las órdenes con saldo neto positivo o ITBIS pendiente y sin factura
+activa. La creación vuelve a comprobar el saldo bajo bloqueo de la orden, por
+lo que rechaza órdenes pagadas o de total cero aunque el selector estuviera
+desactualizado. Una factura desde orden conserva cantidad y precio unitario.
 La tasa se guarda como snapshot por línea; si no está configurada, el total
 queda sin calcular y la emisión se bloquea. Los cobros anteriores se enlazan a
 la factura de la orden en la misma transacción; los pagos posteriores usan ese
@@ -152,6 +162,9 @@ La ruta admite hasta 180 KB de JSON para las dos imágenes codificadas en base64
 Al emitir una factura, se copian el perfil, logo y sello vigentes dentro de la
 misma transacción de emisión y su revisión. No se actualizan facturas ya emitidas
 ni se sustituyen imágenes ausentes por recursos institucionales de la aplicación.
+El sello, cuando existe, aparece junto al total de la factura PDF, sin bloque de
+firma ni espacio reservado cuando falta. Ningún ticket incluye sello; los
+recibos de pago y devolución tampoco incluyen código QR.
 
 El nombre comercial es el nombre de la sastrería en todo el sistema. Se utiliza
 `workshops.name` como nombre canónico y el guardado fiscal sincroniza su copia en
@@ -225,11 +238,106 @@ no se debe activar la cola hasta resolver y validar este caso. Se probó
 aisladamente la creación y eliminación de un evento sintético real; eso no
 constituye una prueba integral de la cola ni del traslado.
 
-En producción, usa HTTPS en el frontend y el callback, almacena los secretos en
-un gestor seguro, enruta `/api` hacia el backend con el mismo host público y
-configura `TRUST_PROXY` solo para proxies de confianza. El limitador de NestJS
-actual usa memoria local y no es suficiente para múltiples instancias; se
-requiere almacenamiento compartido antes de desplegar horizontalmente.
+#### Calendar en Cloudflare Workers
+
+El port Hono conserva las ocho rutas de Calendar, sus códigos HTTP, sesiones,
+roles de propietario/encargado, comprobación de origen, autorización de un solo
+uso vinculada a la sesión, PKCE y validación de identidad y permisos de Google.
+Las llamadas a Google usan `fetch` con tiempo límite y sin seguir redirecciones.
+El cifrado AES-256-GCM conserva el formato y el contexto por taller del backend
+NestJS; la clave debe ser la misma para leer conexiones existentes.
+
+Las variables opcionales del Worker son `GOOGLE_CALENDAR_REDIRECT_URI` y
+`CALENDAR_TOKEN_KEY`, además de la configuración de acceso y base de datos.
+En producción, la URI debe ser exactamente
+`https://tailor-api.kolectiv.com.do/api/calendar/google/callback`.
+Ambas variables deben estar presentes o ambas ausentes. Configuraciones ausentes
+o inválidas devuelven 503 para Calendar sin exponer claves ni tokens.
+No se han creado secretos ni cambiado la configuración de Google o Cloudflare.
+
+Los servicios de sincronización, reintentos, reconciliación y traslado también
+son compatibles con el Worker, pero **no hay cron, consumidor ni arranque
+automático de la cola** y la API sigue rechazando el cambio de calendario.
+Se conserva el bloqueo de seguridad descrito arriba. Las rutas de prueba que
+ejercitan estos servicios solo existen en una entrada de pruebas separada,
+no en el Worker de producción.
+
+Con Docker Desktop y la imagen local `postgres:17-alpine`, se puede verificar el
+port sin leer `.env`, acceder a cuentas reales ni desplegar:
+
+```powershell
+npm run test:worker -- worker/calendar
+npm run worker:calendar-db-smoke
+```
+
+La segunda prueba crea y elimina su propio PostgreSQL y un bundle temporal de
+Workerd. Intercepta las llamadas a Google y Prisma Postgres con respuestas
+sintéticas. Verifica autorización, cifrado compatible, concurrencia de
+selección, versiones de eventos, reintentos, conflictos de propiedad,
+confirmación diferida de ausencias, traslado y desconexión durante un callback.
+No sustituye la validación con Prisma Postgres hospedado ni autoriza activar
+la sincronización automática.
+
+#### Limitación y mantenimiento del Worker
+
+Antes de ejecutar el Worker, aplica `036_worker_rate_limits.sql` con el
+migrador habitual. Esta migración agrega la tabla de contadores y la función
+atómica `consume_worker_rate_limit`; no modifica sesiones ni datos del taller.
+Sin la migración, la base de datos o `SESSION_SECRET`, las solicitudes fallan
+con 503: no se desactiva el limitador ni se usa memoria local como alternativa.
+
+El Worker conserva los límites de NestJS: 120 solicitudes por minuto por ruta
+e IP y 15 para los dos inicios de Google y las cuatro rutas de creación o
+preparación de invitaciones. Usa una ventana móvil de 60 segundos y, al
+excederla, bloquea durante 60 segundos sin prolongar el bloqueo por cada intento.
+Los contadores se comparten entre instancias mediante bloqueos de fila en
+PostgreSQL. Cambiar parámetros, consultas, cookies o `X-Forwarded-For` no
+crea una cuota nueva. `HEAD` comparte la cuota de `GET`; IPv6 se agrupa por
+subred /64, igual que el limitador actual de NestJS.
+
+Solo se acepta la IP que Cloudflare proporciona en `CF-Connecting-IP`; no
+expongas esta entrada detrás de un proxy que permita falsificar esa cabecera.
+La ausencia o invalidez de la cabecera en producción devuelve 503. Para
+desarrollo local en `localhost`, con `ENVIRONMENT=development`, su ausencia
+utiliza una cuota local compartida. Los contadores guardan únicamente un HMAC
+por ruta e IP, no la IP original, cookies ni valores de parámetros.
+Las respuestas 429 incluyen `Retry-After` y `Cache-Control: no-store`; las
+permitidas incluyen `X-RateLimit-Limit`, `X-RateLimit-Remaining` y
+`X-RateLimit-Reset`. Estas cabeceras están expuestas al origen frontend permitido.
+Los preflights CORS no consumen cuota ni consultan la base de datos.
+
+El Cron Trigger declarado en `wrangler.jsonc` ejecuta **solo mantenimiento**
+cada 15 minutos. Elimina sesiones y contadores vencidos en lotes de 1.000,
+con hasta 10 lotes por tabla y ejecución. `FOR UPDATE SKIP LOCKED` evita
+bloquear renovaciones concurrentes o procesar las mismas filas simultáneamente;
+las filas activas o bloqueadas se conservan. Si queda un lote completo, se
+registra `moreMayRemain` para que las siguientes ejecuciones continúen.
+Los fallos se registran sin detalles de conexión y hacen fallar el evento
+programado. No se inicia la cola de Calendar.
+
+```powershell
+npm run test:worker -- worker/protections
+npm run worker:protections-db-smoke
+```
+
+La segunda prueba usa dos instancias de Workerd y un PostgreSQL desechable.
+Comprueba los umbrales exactos bajo concurrencia, expiración de ventanas y
+bloqueos, 503 ante fallos de almacenamiento y el Cron Trigger real con más de
+10.000 sesiones vencidas y una renovación concurrente. No lee `.env` ni
+requiere acceso a Cloudflare. El coste y la latencia de una operación adicional
+de PostgreSQL por solicitud deben medirse con el proveedor hospedado antes de
+desplegar; este limitador no sustituye la protección de tráfico de Cloudflare.
+
+En producción, usa HTTPS en el frontend y el backend, configura
+`FRONTEND_ORIGIN=https://tailor.kolectiv.com.do`,
+`API_ORIGIN=https://tailor-api.kolectiv.com.do` y registra
+`GOOGLE_REDIRECT_URI=https://tailor-api.kolectiv.com.do/api/auth/google/callback`
+en Google. Las cookies de sesión se originan en el host del backend; el frontend
+debe enviar credenciales a ese origen y el backend permitir solo su origen
+explícito mediante CORS. Almacena los secretos en un gestor seguro y configura
+`TRUST_PROXY` solo para proxies de confianza. El limitador de NestJS actual usa
+memoria local y no es suficiente para múltiples instancias; se requiere
+almacenamiento compartido antes de desplegar horizontalmente.
 Configura TLS para PostgreSQL y backups con restauración comprobada.
 
 Los términos y la política de privacidad disponibles en el frontend son

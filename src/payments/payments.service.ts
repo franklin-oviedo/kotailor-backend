@@ -70,13 +70,13 @@ const orderNetPayments = `COALESCE((SELECT sum(CASE WHEN p.kind = 'payment' THEN
 export class PaymentsService {
   constructor(@Inject(Database) private readonly database: Database) {}
 
-  async ticket(workshopId: string, userId: string, paymentId: string, qrUrl: string): Promise<string> {
+  async ticket(workshopId: string, userId: string, paymentId: string): Promise<string> {
     this.validateIds(workshopId, userId, paymentId);
     const { rows: [payment] } = await this.database.pool.query<{
       id: string; kind: PaymentKind; method: PaymentMethod; amountCents: number; reference: string | null;
       reason: string | null; createdAt: Date; createdBy: string; invoiceNumber: number | null; orderNumber: number | null;
       business: ThermalTicket['business']; customer: ThermalTicket['customer'];
-      logoMime: string | null; logoBytes: Buffer | null; sealMime: string | null; sealBytes: Buffer | null;
+      logoMime: string | null; logoBytes: Buffer | null;
     }>(
       `SELECT p.id, p.kind, p.method, p.amount_cents::float8 AS "amountCents", p.reference, p.reason,
               p.created_at AS "createdAt", u.display_name AS "createdBy",
@@ -90,9 +90,7 @@ export class PaymentsService {
                 'documentKind', c.document_kind, 'documentNumber', c.document_number
               ) END AS customer,
               CASE WHEN i.id IS NOT NULL THEN i.workshop_logo_mime_type ELSE b.logo_mime_type END AS "logoMime",
-              CASE WHEN i.id IS NOT NULL THEN i.workshop_logo_bytes ELSE b.logo_bytes END AS "logoBytes",
-              CASE WHEN i.id IS NOT NULL THEN i.workshop_seal_mime_type ELSE b.seal_mime_type END AS "sealMime",
-              CASE WHEN i.id IS NOT NULL THEN i.workshop_seal_bytes ELSE b.seal_bytes END AS "sealBytes"
+              CASE WHEN i.id IS NOT NULL THEN i.workshop_logo_bytes ELSE b.logo_bytes END AS "logoBytes"
        FROM order_payments p
        JOIN workshops w ON w.id = p.workshop_id
        JOIN app_users u ON u.id = p.created_by
@@ -119,18 +117,16 @@ export class PaymentsService {
     if (refund && payment.reason) facts.push({ label: 'Motivo de devolución', value: payment.reason });
 
     const ticket: ThermalTicket = {
+      kind: 'receipt',
       title: refund ? 'Recibo de devolución' : 'Recibo de pago',
       number: `REC-${payment.id.toUpperCase()}`,
       date: payment.createdAt,
       user: payment.createdBy,
-      qrUrl,
       business: payment.business,
       customer: payment.customer,
       logo: payment.logoMime && payment.logoBytes ? { mime: payment.logoMime, bytes: payment.logoBytes } : null,
-      seal: payment.sealMime && payment.sealBytes ? { mime: payment.sealMime, bytes: payment.sealBytes } : null,
       facts,
       totals: [{ label: refund ? 'Monto devuelto' : 'Monto pagado', value: receiptMoney.format(payment.amountCents / 100), emphasis: true }],
-      notes: ['Este recibo no sustituye un comprobante fiscal autorizado por la DGII.'],
     };
     return renderThermalTicket(ticket);
   }
@@ -208,7 +204,7 @@ export class PaymentsService {
           `SELECT COALESCE(sum(CASE WHEN kind = 'payment' THEN amount_cents ELSE -amount_cents END), 0)::float8 AS paid
            FROM order_payments WHERE workshop_id = $1 AND order_id = $2`, [workshopId, orderId],
         );
-        if (balance.rows[0].paid + input.amountCents > total) {
+        if (Number(balance.rows[0].paid) + input.amountCents > total) {
           throw new ConflictException('Payment exceeds order balance');
         }
       } else {
@@ -429,7 +425,7 @@ export class PaymentsService {
            FROM order_payments WHERE workshop_id = $1 AND invoice_id = $2`,
           [workshopId, invoiceId],
         );
-        if (balance.rows[0].paid + input.amountCents > Number(invoice.rows[0].total)) {
+        if (Number(balance.rows[0].paid) + input.amountCents > Number(invoice.rows[0].total)) {
           throw new ConflictException('Payment exceeds invoice balance');
         }
       } else {

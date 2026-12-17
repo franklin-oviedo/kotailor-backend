@@ -33,7 +33,7 @@ export class GoogleCalendarOAuth {
   private readonly logger = new Logger(GoogleCalendarOAuth.name);
 
   constructor(
-    @Inject(CONFIGURATION) private readonly config: Configuration,
+    @Inject(CONFIGURATION) private readonly config: Pick<Configuration, 'calendar' | 'googleClientId'>,
     @Inject(CALENDAR_OAUTH_CLIENT) private readonly client: CalendarOAuthClient,
   ) {}
 

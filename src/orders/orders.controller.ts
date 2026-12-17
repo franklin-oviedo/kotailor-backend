@@ -9,6 +9,7 @@ import { CONFIGURATION, type Configuration } from '../config.js';
 import { measurementCatalog } from '../customers/measurement.schema.js';
 import { Database } from '../database/database.js';
 import { parsePage, queryPage } from '../database/pagination.js';
+import { orderInvoiceEligible } from './invoice-eligibility.js';
 import {
   orderSchema, OrderFilter, OrderStatus, ProductionDeliveryFilter, ProductionResponsibleFilter,
   responsibleFilterSchema, statusChangeSchema, taxSettingsSchema,
@@ -80,9 +81,11 @@ export class OrdersController {
     @Req() request: Request, @Param('workshopId', ParseUUIDPipe) workshopId: string,
     @Query('search') search: unknown, @Query('filter') filter: unknown,
     @Query('page') page: unknown, @Query('pageSize') pageSize: unknown,
+    @Query('invoiceEligible') invoiceEligible: unknown,
   ) {
     if (search !== undefined && (typeof search !== 'string' || search.length > 120)) throw new BadRequestException('Invalid search');
     if (filter !== undefined && !Object.values(OrderFilter).some((item) => item === filter)) throw new BadRequestException('Invalid filter');
+    if (invoiceEligible !== undefined && invoiceEligible !== 'true') throw new BadRequestException('Invalid invoice eligibility filter');
     await this.requireMembership(request.session.userId!, workshopId);
     const term = typeof search === 'string' ? search.trim().replace(/[\\%_]/g, '\\$&') : '';
     const filterValue = filter ?? OrderFilter.All;
@@ -90,10 +93,13 @@ export class OrdersController {
          (SELECT 1 FROM workshop_memberships WHERE workshop_id = o.workshop_id AND user_id = $3)
          AND (o.customer_name ILIKE $2 OR o.catalog_name ILIKE $2 OR
               ('OT-' || CASE WHEN length(o.number::text) < 4 THEN lpad(o.number::text, 4, '0')
-                             ELSE o.number::text END) ILIKE $2)`;
+                             ELSE o.number::text END) ILIKE $2)
+         ${invoiceEligible === 'true' ? `AND ${orderInvoiceEligible} AND NOT EXISTS
+           (SELECT 1 FROM administrative_invoices i WHERE i.workshop_id = o.workshop_id
+            AND i.order_id = o.id AND i.status <> 'void')` : ''}`;
     const { rows, ...result } = await queryPage(this.database.pool,
       `SELECT o.id, o.number, o.customer_id AS "customerId", o.customer_name AS "customerName", o.catalog_name AS "catalogName",
-              o.status, o.subtotal_cents::float8 AS "subtotalCents", o.tax_cents::float8 AS "taxCents",
+              o.status, o.quantity, o.subtotal_cents::float8 AS "subtotalCents", o.tax_cents::float8 AS "taxCents",
               o.tax_treatment AS "taxTreatment", o.tax_basis_points AS "taxBasisPoints",
               to_char(o.delivery_local, 'YYYY-MM-DD"T"HH24:MI') AS "deliveryLocal", o.created_at AS "createdAt"
        FROM workshop_orders o
@@ -219,7 +225,7 @@ export class OrdersController {
     await this.requireMembership(request.session.userId!, workshopId);
     const result = await this.database.pool.query(
       `SELECT o.id, o.number, o.customer_name AS "customerName", o.catalog_name AS "catalogName",
-              o.catalog_instructions AS "instructions", o.status, o.tax_treatment AS "taxTreatment",
+              o.catalog_instructions AS "instructions", o.status, o.quantity, o.tax_treatment AS "taxTreatment",
               o.subtotal_cents::float8 AS "subtotalCents", o.tax_basis_points AS "taxBasisPoints",
               o.tax_cents::float8 AS "taxCents", o.measurement_snapshots AS "measurementSnapshots",
               o.responsible_name AS "responsibleName", o.created_at AS "createdAt",
@@ -296,6 +302,8 @@ export class OrdersController {
     const parsed = orderSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestException('Invalid order');
     const input = parsed.data;
+    const quantity = input.quantity ?? 1;
+    if (input.subtotalCents % quantity !== 0) throw new BadRequestException('Invalid unit price for quantity');
     const { requestId, ...requestData } = input;
     const requestHash = createHash('sha256').update(JSON.stringify(requestData)).digest('hex');
     const client = await this.database.pool.connect();
@@ -376,11 +384,11 @@ export class OrdersController {
         `INSERT INTO workshop_orders
          (workshop_id, number, customer_id, customer_name, catalog_name, catalog_instructions, tax_treatment,
           subtotal_cents, tax_basis_points, tax_cents, measurement_snapshots, delivery_local, responsible_name, created_by,
-          request_id, request_hash, responsible_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id, number`,
+          request_id, request_hash, responsible_id, quantity)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id, number`,
         [workshopId, sequence.rows[0].last_number, input.customerId, customer.rows[0].name, item.name,
           item.instructions, item.tax_treatment, input.subtotalCents, rate, taxCents, JSON.stringify(snapshots),
-          input.deliveryLocal, responsibleName, request.session.userId, requestId, requestHash, input.responsibleId],
+          input.deliveryLocal, responsibleName, request.session.userId, requestId, requestHash, input.responsibleId, quantity],
       );
       await client.query('COMMIT');
       return created.rows[0];

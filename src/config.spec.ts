@@ -4,6 +4,7 @@ const valid: NodeJS.ProcessEnv = {
   NODE_ENV: 'test',
   PORT: '3000',
   FRONTEND_ORIGIN: 'http://localhost:4200',
+  API_ORIGIN: 'http://localhost:3000',
   GOOGLE_REDIRECT_URI: 'http://localhost:3000/api/auth/google/callback',
   GOOGLE_CLIENT_ID: 'test-client',
   GOOGLE_CLIENT_SECRET: 'test-client-secret',
@@ -21,7 +22,7 @@ describe('readConfiguration', () => {
     );
   });
 
-  it('requires HTTPS in production and a shared session cookie hostname', () => {
+  it('requires HTTPS in production and keeps the OAuth callback on the API origin', () => {
     expect(() => readConfiguration({ ...valid, NODE_ENV: 'production' })).toThrow(
       'Invalid URL',
     );
@@ -30,7 +31,11 @@ describe('readConfiguration', () => {
         ...valid,
         GOOGLE_REDIRECT_URI: 'http://127.0.0.1:3000/api/auth/google/callback',
       }),
-    ).toThrow('share a hostname');
+    ).toThrow('must use the API_ORIGIN');
+    expect(readConfiguration(valid)).toMatchObject({
+      frontendOrigin: 'http://localhost:4200',
+      apiOrigin: 'http://localhost:3000',
+    });
   });
 
   it('rejects a callback path that is not implemented', () => {
@@ -40,6 +45,9 @@ describe('readConfiguration', () => {
         GOOGLE_REDIRECT_URI: 'http://localhost:3000/wrong',
       }),
     ).toThrow('must end with');
+    expect(() =>
+      readConfiguration({ ...valid, API_ORIGIN: 'http://localhost:3000/api' }),
+    ).toThrow('API_ORIGIN must be an origin');
   });
 
   it('requires a complete and valid separate Google Calendar configuration', () => {

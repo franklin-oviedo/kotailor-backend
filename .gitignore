@@ -2,6 +2,9 @@
 /dist
 /node_modules
 /build
+/worker/generated
+/worker/dist
+/.wrangler
 
 # TypeScript build cache
 *.tsbuildinfo

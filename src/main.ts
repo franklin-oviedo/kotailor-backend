@@ -22,7 +22,7 @@ async function bootstrap() {
     '025_administrative_invoices.sql', '026_invoice_payment_links.sql', '027_invoice_issued_total_constraint.sql',
     '028_payment_reference.sql', '029_invoice_reissue_after_void.sql', '030_optional_invoice_tax.sql',
     '031_invoice_company_seal.sql', '032_customer_address.sql',
-    '033_workshop_commercial_name.sql',
+    '033_workshop_commercial_name.sql', '034_catalog_laundry.sql', '035_order_quantity.sql',
   ];
   const migration = await app.get(Database).pool.query(
     'SELECT COUNT(*)::int AS count FROM schema_migrations WHERE name = ANY($1)',

@@ -71,8 +71,8 @@ databaseSuite('Payment HTTP endpoints', () => {
     const order = (await database.pool.query<{ id: string }>(
       `INSERT INTO workshop_orders
        (workshop_id, number, customer_id, customer_name, catalog_name, catalog_instructions, tax_treatment,
-        subtotal_cents, tax_basis_points, tax_cents, measurement_snapshots, delivery_local, created_by)
-       VALUES ($1, 1, $2, 'Synthetic', 'Test', '', 'exempt', 10000, 0, 0, '[]', '2030-01-01', $3) RETURNING id`,
+        subtotal_cents, quantity, tax_basis_points, tax_cents, measurement_snapshots, delivery_local, created_by)
+       VALUES ($1, 1, $2, 'Synthetic', 'Test', '', 'exempt', 10000, 2, 0, 0, '[]', '2030-01-01', $3) RETURNING id`,
       [workshopId, customer, me.body.user.id],
     )).rows[0].id;
     const url = `/api/workshops/${workshopId}/orders/${order}/payments`;
@@ -101,6 +101,8 @@ databaseSuite('Payment HTTP endpoints', () => {
     expect(receipt.text).toContain('OT-0001');
     expect(receipt.text).toContain('TRX-TEST-0248');
     expect(receipt.text).not.toContain('Logo de la sastrería');
+    expect(receipt.text).not.toContain('Código QR');
+    expect(receipt.text).not.toContain('Sello de la sastrería');
     const dashboardUrl = `/api/workshops/${workshopId}/payments/dashboard`;
     expect((await browser.get(dashboardUrl).expect(200)).body).toMatchObject({
       collectedMonthCents: 5000, movements: [], pagination: { total: 0 },
@@ -111,13 +113,18 @@ databaseSuite('Payment HTTP endpoints', () => {
       source: 'order', orderId: order, requestId: randomUUID(), issueDate: today,
       dueDate: null, terms: '', notes: '',
     };
+    const invoiceCandidates = async () => (await browser.get(`/api/workshops/${workshopId}/orders`)
+      .query({ invoiceEligible: 'true', search: 'OT-0001' }).expect(200)).body.orders;
+    expect(await invoiceCandidates()).toEqual([expect.objectContaining({ id: order })]);
     await browser.post(invoiceUrl).send(invoiceInput).expect(403);
     const invoice = await browser.post(invoiceUrl).set('Origin', config.frontendOrigin)
       .send(invoiceInput).expect(201);
+    expect(await invoiceCandidates()).toEqual([]);
     expect(await availableOrders()).toEqual([]);
     const detail = await browser.get(`${invoiceUrl}/${invoice.body.id}`).expect(200);
     expect(detail.body.paidCents).toBe(5000);
     expect(detail.body.orderNumber).toBe(1);
+    expect(detail.body.lines[0]).toMatchObject({ quantityMilli: 2000, unitPriceCents: 5000 });
     await browser.put(`${invoiceUrl}/${invoice.body.id}`).set('Origin', config.frontendOrigin)
       .send({ expectedVersion: 1, hasTax: true, dueDate: null, terms: '', notes: '' }).expect(409);
     await browser.post(`${invoiceUrl}/${invoice.body.id}/issue`).set('Origin', config.frontendOrigin)
@@ -151,6 +158,7 @@ databaseSuite('Payment HTTP endpoints', () => {
     expect(await availableOrders()).toEqual([expect.objectContaining({ id: order })]);
     await browser.post(voidUrl).set('Origin', config.frontendOrigin)
       .send({ expectedVersion: 2, reason: 'Prueba de anulación' }).expect(201);
+    expect(await invoiceCandidates()).toEqual([expect.objectContaining({ id: order })]);
     expect(await availableOrders()).toEqual([expect.objectContaining({ id: order })]);
 
     const replacement = await browser.post(invoiceUrl).set('Origin', config.frontendOrigin)
@@ -214,7 +222,7 @@ databaseSuite('Payment HTTP endpoints', () => {
     expect(Buffer.isBuffer(pdf.body)).toBe(true);
     const document = pdfText(Buffer.from(pdf.body));
     expect(Buffer.from(pdf.body).subarray(0, 5).toString()).toBe('%PDF-');
-    expect(document).toContain('NO CONSTITUYE UN COMPROBANTE FISCAL AUTORIZADO POR LA DGII');
+    expect(document).not.toContain('NO CONSTITUYE UN COMPROBANTE FISCAL AUTORIZADO POR LA DGII');
     expect(document).toContain('Factura sin ITBIS');
     expect(document).not.toContain('ITBIS:');
 
@@ -425,6 +433,61 @@ databaseSuite('Payment HTTP endpoints', () => {
     await browser.get(invoiceUrl).query({ status: 'invalid' }).expect(400);
   }, 15_000);
 
+  it('filters invoice candidates by net balance and serializes payment against invoice creation', async () => {
+    const browser = request.agent(app.getHttpServer());
+    await browser.get('/api/auth/google').expect(302);
+    await browser.get('/api/auth/google/callback?state=test-state&code=test').expect(302);
+    const me = await browser.get('/api/auth/me').expect(200);
+    const customer = (await database.pool.query<{ id: string }>(
+      `INSERT INTO customers (workshop_id, name, phone, kind)
+       VALUES ($1, 'Eligibility synthetic', '8095550101', 'person') RETURNING id`, [workshopId],
+    )).rows[0].id;
+    const makeOrder = async (number: number, subtotal: number, pendingTax = false) =>
+      (await database.pool.query<{ id: string }>(
+        `INSERT INTO workshop_orders
+         (workshop_id, number, customer_id, customer_name, catalog_name, catalog_instructions, tax_treatment,
+          subtotal_cents, tax_basis_points, tax_cents, measurement_snapshots, delivery_local, created_by)
+         VALUES ($1, $2, $3, 'Eligibility synthetic', 'Test', '', $4, $5, $6::integer, $6::integer, '[]', '2030-01-01', $7)
+         RETURNING id`,
+        [workshopId, number, customer, pendingTax ? 'taxable' : 'exempt', subtotal, pendingTax ? null : 0, me.body.user.id],
+      )).rows[0].id;
+    const paid = await makeOrder(90001, 10000);
+    const partial = await makeOrder(90002, 10000);
+    const zero = await makeOrder(90003, 0);
+    const pending = await makeOrder(90004, 10000, true);
+    const race = await makeOrder(90005, 10000);
+    const orderUrl = `/api/workshops/${workshopId}/orders`;
+    const invoiceUrl = `/api/workshops/${workshopId}/invoices`;
+    const payment = (id: string, amountCents: number) => browser.post(`${orderUrl}/${id}/payments`)
+      .set('Origin', config.frontendOrigin)
+      .send({ kind: 'payment', method: 'cash', amountCents, requestId: randomUUID() });
+    const paidPayment = await payment(paid, 10000).expect(201);
+    await payment(partial, 5000).expect(201);
+    const candidates = async () => (await browser.get(orderUrl)
+      .query({ invoiceEligible: 'true', search: 'Eligibility synthetic' }).expect(200)).body.orders
+      .map((item: { id: string }) => item.id);
+    const initialCandidates = await candidates();
+    expect(initialCandidates).toEqual(expect.arrayContaining([partial, pending, race]));
+    expect(initialCandidates).not.toContain(paid);
+    expect(initialCandidates).not.toContain(zero);
+    const invoiceInput = (orderId: string) => ({
+      source: 'order', orderId, requestId: randomUUID(), issueDate: '2026-01-01', dueDate: null, terms: '', notes: '',
+    });
+    await browser.post(invoiceUrl).set('Origin', config.frontendOrigin).send(invoiceInput(paid)).expect(409);
+    await browser.post(invoiceUrl).set('Origin', config.frontendOrigin).send(invoiceInput(zero)).expect(409);
+    await browser.post(`${orderUrl}/${paid}/payments`).set('Origin', config.frontendOrigin)
+      .send({ kind: 'refund', method: 'cash', amountCents: 5000, originalPaymentId: paidPayment.body.id,
+        reason: 'Devolución sintética', requestId: randomUUID() }).expect(201);
+    expect(await candidates()).toContain(paid);
+
+    const [paymentResult, invoiceResult] = await Promise.all([
+      payment(race, 10000),
+      browser.post(invoiceUrl).set('Origin', config.frontendOrigin).send(invoiceInput(race)),
+    ]);
+    expect([paymentResult.status, invoiceResult.status].sort((a, b) => a - b)).toEqual([201, 409]);
+    expect(await candidates()).not.toContain(race);
+  }, 15_000);
+
   it('persists the complete fiscal form atomically and snapshots its current identity only on issuance', async () => {
     const browser = request.agent(app.getHttpServer());
     await browser.get('/api/auth/google').expect(302);
@@ -507,11 +570,19 @@ databaseSuite('Payment HTTP endpoints', () => {
     const ticket = await browser.get(`${invoicesUrl}/${draft.id}/ticket`).expect(200);
     expect(ticket.text).toContain('Marca Vigente');
     expect(ticket.text).toContain('Logo de la sastrería');
-    expect(ticket.text).toContain('Sello de la sastrería');
+    expect(ticket.text).not.toContain('Sello de la sastrería');
+    expect(ticket.text).not.toContain('DGII');
     expect(ticket.text).toContain('class="status">Estado: <strong>EMITIDA</strong>');
     const header = ticket.text.slice(ticket.text.indexOf('<header>'), ticket.text.indexOf('</header>'));
-    expect(header).toContain('Sello de la sastrería');
+    expect(header).not.toContain('Sello de la sastrería');
     for (const value of Object.values({ ...original, tradeName: 'Marca Vigente' })) expect(header).toContain(value);
+    const payment = await browser.post(`${invoicesUrl}/${draft.id}/payments`).set('Origin', config.frontendOrigin)
+      .send({ kind: 'payment', method: 'cash', amountCents: 1000, requestId: randomUUID() }).expect(201);
+    const receipt = await browser.get(`/api/workshops/${workshopId}/payments/${payment.body.id}/ticket`).expect(200);
+    expect(receipt.text).toContain('Logo de la sastrería');
+    expect(receipt.text).not.toContain('Sello de la sastrería');
+    expect(receipt.text).not.toContain('Código QR');
+    expect(receipt.text).not.toContain('DGII');
     const newName = `Cambio posterior ${'S'.repeat(130)}`;
     await browser.put(profileUrl).set('Origin', config.frontendOrigin).send({
       ...original, tradeName: newName, logoDataUrl: null, sealDataUrl: null,

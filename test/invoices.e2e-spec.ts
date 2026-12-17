@@ -113,7 +113,7 @@ databaseSuite('Administrative invoices and shared payments', () => {
     })).rejects.toBeInstanceOf(ConflictException);
     const pdf = await invoices.pdf(workshopId, ownerId, created.id);
     expect(pdf.subarray(0, 8).toString('ascii')).toBe('%PDF-1.4');
-    expect(pdfText(pdf)).toContain('NO CONSTITUYE UN COMPROBANTE FISCAL AUTORIZADO POR LA DGII');
+    expect(pdfText(pdf)).not.toContain('NO CONSTITUYE UN COMPROBANTE FISCAL AUTORIZADO POR LA DGII');
     expect((await invoices.detail(workshopId, ownerId, created.id)).status).toBe(InvoiceStatus.Issued);
 
     const voidInput = { expectedVersion: 3, reason: 'Correccion requerida' };
@@ -210,7 +210,7 @@ databaseSuite('Administrative invoices and shared payments', () => {
     const ticket = await invoices.thermalTicket(workshopId, ownerId, historical.id, qrUrl);
     expect(ticket).toContain('Marca Original');
     expect(ticket).toContain('Logo de la sastrería');
-    expect(ticket).toContain('Sello de la sastrería');
+    expect(ticket).not.toContain('Sello de la sastrería');
     expect(ticket).toContain('Servicio 60');
     expect(ticket).toContain('TOTAL GENERAL');
     expect(ticket).toContain('EMITIDA');

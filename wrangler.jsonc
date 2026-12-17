@@ -1,0 +1,17 @@
+{
+  "name": "tailor-api",
+  "main": "worker/dist/index.mjs",
+  "compatibility_date": "2026-12-17",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "rules": [
+    { "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": true }
+  ],
+  "routes": [
+    { "pattern": "tailor-api.kolectiv.com.do", "custom_domain": true }
+  ],
+  "vars": {
+    "ENVIRONMENT": "production"
+  }
+}

@@ -8,6 +8,7 @@ export interface Configuration {
   production: boolean;
   port: number;
   frontendOrigin: string;
+  apiOrigin: string;
   googleRedirectUri: string;
   googleClientId: string;
   googleClientSecret: string;
@@ -51,8 +52,15 @@ export function readConfiguration(
     throw new Error('FRONTEND_ORIGIN must be an origin without a path');
   }
   const redirect = url('GOOGLE_REDIRECT_URI');
-  if (redirect.hostname !== frontend.hostname) {
-    throw new Error('Frontend and callback must share a hostname for session cookies');
+  if (production && !env.API_ORIGIN?.trim()) {
+    throw new Error('Missing required environment variable: API_ORIGIN');
+  }
+  const api = env.API_ORIGIN?.trim() ? url('API_ORIGIN') : new URL(redirect.origin);
+  if (api.pathname !== '/') {
+    throw new Error('API_ORIGIN must be an origin without a path');
+  }
+  if (redirect.origin !== api.origin) {
+    throw new Error('GOOGLE_REDIRECT_URI must use the API_ORIGIN');
   }
   if (redirect.pathname !== '/api/auth/google/callback') {
     throw new Error('GOOGLE_REDIRECT_URI must end with /api/auth/google/callback');
@@ -63,7 +71,7 @@ export function readConfiguration(
   if (calendarRedirect || calendarTokenKey) {
     const calendarUrl = url('GOOGLE_CALENDAR_REDIRECT_URI');
     const tokenKey = required('CALENDAR_TOKEN_KEY');
-    if (calendarUrl.hostname !== frontend.hostname || calendarUrl.pathname !== '/api/calendar/google/callback') {
+    if (calendarUrl.origin !== api.origin || calendarUrl.pathname !== '/api/calendar/google/callback') {
       throw new Error('Invalid Google Calendar callback');
     }
     if (!/^[A-Za-z0-9_-]{43}$/.test(tokenKey)
@@ -88,6 +96,7 @@ export function readConfiguration(
     production,
     port,
     frontendOrigin: frontend.origin,
+    apiOrigin: api.origin,
     googleRedirectUri: redirect.href,
     googleClientId: required('GOOGLE_CLIENT_ID'),
     googleClientSecret: required('GOOGLE_CLIENT_SECRET'),
