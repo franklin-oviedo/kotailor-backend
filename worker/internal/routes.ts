@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { catalogRoutes } from './catalog.js';
 import { customerRoutes } from './customers.js';
+import { subscriptionPlanRoutes } from './subscription-plans.js';
 import { defaultFactory, errorResponse, HttpError, type DatabaseFactory, type Env } from './common.js';
 
 export function createInternalRoutes(factory: DatabaseFactory = defaultFactory) {
@@ -43,5 +44,6 @@ export function createInternalRoutes(factory: DatabaseFactory = defaultFactory) 
   });
   routes.route('/', catalogRoutes(factory));
   routes.route('/', customerRoutes(factory));
+  routes.route('/', subscriptionPlanRoutes(factory));
   return routes;
 }

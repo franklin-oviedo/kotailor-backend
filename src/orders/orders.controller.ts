@@ -61,10 +61,21 @@ export class OrdersController {
         [workshopId, request.session.userId],
       );
       if (!membership.rowCount) throw new ForbiddenException('Owner access required');
+      const current = await client.query<{ rate: number | null }>(
+        'SELECT itbis_basis_points AS rate FROM workshops WHERE id = $1 FOR UPDATE', [workshopId],
+      );
       const result = await client.query(
         'UPDATE workshops SET itbis_basis_points = $2 WHERE id = $1 RETURNING itbis_basis_points AS "itbisBasisPoints"',
         [workshopId, parsed.data.itbisBasisPoints],
       );
+      if (current.rows[0].rate !== parsed.data.itbisBasisPoints) {
+        await client.query(
+          `INSERT INTO workshop_audit_events
+           (workshop_id, actor_id, action, entity_id, changed_fields, previous_integer, next_integer)
+           VALUES ($1, $2, 'workshop.order_tax_settings_updated', $1, ARRAY['itbisBasisPoints'], $3, $4)`,
+          [workshopId, request.session.userId, current.rows[0].rate, parsed.data.itbisBasisPoints],
+        );
+      }
       await client.query('COMMIT');
       return result.rows[0];
     } catch (error) {
@@ -390,6 +401,11 @@ export class OrdersController {
           item.instructions, item.tax_treatment, input.subtotalCents, rate, taxCents, JSON.stringify(snapshots),
           input.deliveryLocal, responsibleName, request.session.userId, requestId, requestHash, input.responsibleId, quantity],
       );
+      const usage = await client.query<{ allowed: boolean }>(
+        'SELECT workshop_record_monthly_order($1, $2, $3) AS allowed',
+        [workshopId, created.rows[0].id, requestId],
+      );
+      if (!usage.rows[0].allowed) throw new ConflictException('Monthly order limit reached or subscription is read-only');
       await client.query('COMMIT');
       return created.rows[0];
     } catch (error) {

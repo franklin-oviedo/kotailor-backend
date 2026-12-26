@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { readConfiguration } from '../src/config.js';
 import { Database } from '../src/database/database.js';
 import { PaymentKind, PaymentMethod } from '../src/payments/payments.schema.js';
 import { PaymentsService } from '../src/payments/payments.service.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -21,7 +21,7 @@ databaseSuite('Order payment ledger', () => {
   const subjects = [`payments-owner-${suffix}`, `payments-staff-${suffix}`];
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     database = new Database(readConfiguration());
     service = new PaymentsService(database);
     const users = await database.pool.query<{ id: string }>(
@@ -51,13 +51,7 @@ databaseSuite('Order payment ledger', () => {
   });
 
   afterAll(async () => {
-    if (!database) return;
-    try {
-      if (workshopId) await database.pool.query('DELETE FROM workshops WHERE id = $1', [workshopId]);
-      await database.pool.query('DELETE FROM app_users WHERE google_subject = ANY($1::text[])', [subjects]);
-    } finally {
-      await database.onModuleDestroy();
-    }
+    if (database) await database.onModuleDestroy();
   });
 
   it('prevents overpayment under concurrency and retries the same request without duplicates', async () => {

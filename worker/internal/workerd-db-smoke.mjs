@@ -10,19 +10,33 @@ let container;
 let pool;
 let worker;
 try {
-  container = execFileSync('docker', ['run', '--pull=never', '--rm', '-d', '--name',
-    `kotailor-workerd-internal-${randomBytes(8).toString('hex')}`, '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
-    '-p', '127.0.0.1::5432', 'postgres:17-alpine'], { encoding: 'utf8' }).trim();
-  const port = Number(execFileSync('docker', ['port', container, '5432/tcp'], { encoding: 'utf8' }).trim().split(':').pop());
-  pool = new pg.Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', max: 12 });
+  const existingDatabase = process.env.KOTAILOR_TEST_DATABASE;
+  if (existingDatabase) {
+    assert.match(existingDatabase, /^kotailor_invitation_test_[a-f0-9]{32}$/);
+    pool = new pg.Pool({ database: existingDatabase, max: 12 });
+  } else {
+    container = execFileSync('docker', ['run', '--pull=never', '--rm', '-d', '--name',
+      `kotailor-workerd-internal-${randomBytes(8).toString('hex')}`, '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
+      '-p', '127.0.0.1::5432', 'postgres:17-alpine'], { encoding: 'utf8' }).trim();
+    const port = Number(execFileSync('docker', ['port', container, '5432/tcp'], { encoding: 'utf8' }).trim().split(':').pop());
+    pool = new pg.Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', max: 12 });
+  }
   let ready = false;
   for (let i = 0; i < 30; i++) {
     try { await pool.query('SELECT 1'); ready = true; break; } catch { await delay(500); }
   }
   assert(ready, 'Isolated PostgreSQL did not start');
+  if (existingDatabase) {
+    const existing = await pool.query(`SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','S','f') LIMIT 1`);
+    assert.equal(existing.rowCount, 0, 'The internal test database must be empty');
+  }
   for (const migration of ['001_identity.sql', '002_clients.sql', '003_measurements.sql', '004_measurement_garments.sql',
-    '005_garment_catalog.sql', '006_catalog_revision.sql', '010_customer_invitations.sql',
-    '011_client_measurement_drafts.sql', '012_measurement_submissions.sql', '032_customer_address.sql', '034_catalog_laundry.sql', '036_worker_rate_limits.sql']) {
+    '005_garment_catalog.sql', '006_catalog_revision.sql', '009_administrator_invitations.sql', '010_customer_invitations.sql',
+    '011_client_measurement_drafts.sql', '012_measurement_submissions.sql', '032_customer_address.sql', '034_catalog_laundry.sql',
+    '036_worker_rate_limits.sql', '041_customer_invitation_revocation.sql', '042_customer_portal_suspension.sql',
+    '043_customer_profile_revision.sql', '044_customer_email_changes.sql', '045_workshop_employees.sql',
+    '047_invitation_delivery_and_revocation.sql', '048_workshop_audit_events.sql', '049_audit_tax_settings.sql']) {
     await pool.query(await readFile(`migrations/${migration}`, 'utf8'));
   }
   const user = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('synthetic','test@example.invalid','Synthetic') RETURNING id")).rows[0].id;
@@ -121,6 +135,17 @@ try {
   assert.equal(created.status, 201);
   const customer = (await created.json()).id;
   assert.equal((await call(`${customers}/${customer}`, 'GET')).status, 200);
+  await pool.query("UPDATE workshop_memberships SET role='manager' WHERE workshop_id=$1 AND user_id=$2", [workshop, user]);
+  const edited = await call(`${customers}/${customer}`, 'PUT', {
+    name: 'Updated synthetic', phone: '8095550100', address: null, kind: 'person',
+    documentKind: null, documentNumber: null, contactAuthorized: true, revision: 1,
+  });
+  assert.equal(edited.status, 200);
+  const audit = await pool.query('SELECT actor_id, changed_fields FROM workshop_audit_events WHERE workshop_id=$1 AND entity_id=$2', [workshop, customer]);
+  assert.deepEqual(audit.rows, [{ actor_id: user, changed_fields: ['name'] }]);
+  const history = await call(`/api/workshops/${workshop}/audit-events`, 'GET');
+  assert.equal(history.status, 200);
+  assert.deepEqual((await history.json()).events.map((event) => event.action), ['customer.profile_updated']);
   const customerList = await call(`${customers}?search=Synthetic`, 'GET');
   assert.equal(customerList.status, 200);
   assert.equal((await customerList.json()).pagination.total, 1);

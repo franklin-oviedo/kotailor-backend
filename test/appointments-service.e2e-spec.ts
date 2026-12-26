@@ -1,10 +1,10 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { AppointmentActor, AppointmentKind } from '../src/appointments/appointments.schema.js';
 import { AppointmentsService } from '../src/appointments/appointments.service.js';
 import { readConfiguration } from '../src/config.js';
 import { Database } from '../src/database/database.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -18,7 +18,7 @@ databaseSuite('Appointment operations', () => {
   let customers: string[];
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     database = new Database(readConfiguration());
     service = new AppointmentsService(database);
     const userRows = await database.pool.query<{ id: string }>(
@@ -50,13 +50,7 @@ databaseSuite('Appointment operations', () => {
   });
 
   afterAll(async () => {
-    if (!database) return;
-    try {
-      if (workshops.length) await database.pool.query('DELETE FROM workshops WHERE id = ANY($1::uuid[])', [workshops]);
-      await database.pool.query('DELETE FROM app_users WHERE google_subject = ANY($1::text[])', [subjects]);
-    } finally {
-      await database.onModuleDestroy();
-    }
+    if (database) await database.onModuleDestroy();
   });
 
   it('creates idempotently and validates roles, customer links and responsible membership', async () => {

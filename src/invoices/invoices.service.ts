@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { Database } from '../database/database.js';
 import { queryPage } from '../database/pagination.js';
 import { renderThermalTicket } from '../documents/thermal-ticket.js';
+import { formatDop } from '../documents/money.js';
 import { orderInvoiceEligible } from '../orders/invoice-eligibility.js';
 import { taxSettingsSchema } from '../orders/orders.schema.js';
 import { invoicePdf } from './invoice-pdf.js';
@@ -179,9 +180,8 @@ export class InvoicesService {
     );
     if (!assets.rowCount) throw new NotFoundException('Invoice not found');
     const { logo, logoMime, issuedAt, userName } = assets.rows[0];
-    const formatter = new Intl.NumberFormat('es-DO', { style: 'currency', currency: 'DOP' });
     const quantity = new Intl.NumberFormat('es-DO', { maximumFractionDigits: 3 });
-    const money = (cents: number | null) => cents === null ? 'Sin calcular' : formatter.format(cents / 100);
+    const money = (cents: number | null) => cents === null ? 'Sin calcular' : formatDop(cents);
     const discount = invoice.lines.reduce((sum, line) => sum + line.discountCents, 0);
     return renderThermalTicket({
       kind: 'invoice',
@@ -404,10 +404,21 @@ export class InvoicesService {
     const result = await this.database.pool.query(
       `WITH owner AS MATERIALIZED (
          SELECT 1 FROM workshop_memberships WHERE workshop_id = $1 AND user_id = $2 AND role = 'owner' FOR SHARE
+       ), previous AS MATERIALIZED (
+         SELECT id, allow_invoices_without_tax AS value FROM workshops
+         WHERE id = $1 AND EXISTS (SELECT 1 FROM owner) FOR UPDATE
+       ), updated AS (
+         UPDATE workshops w SET allow_invoices_without_tax = $3
+         FROM previous p WHERE w.id = p.id
+         RETURNING w.allow_invoices_without_tax AS value
+       ), audit AS (
+         INSERT INTO workshop_audit_events
+           (workshop_id, actor_id, action, entity_id, changed_fields, previous_boolean, next_boolean)
+         SELECT $1, $2, 'workshop.invoice_tax_settings_updated', $1, ARRAY['allowInvoicesWithoutTax'], p.value, u.value
+         FROM previous p CROSS JOIN updated u WHERE p.value IS DISTINCT FROM u.value
+         RETURNING id
        )
-       UPDATE workshops SET allow_invoices_without_tax = $3
-       WHERE id = $1 AND EXISTS (SELECT 1 FROM owner)
-       RETURNING allow_invoices_without_tax AS "allowInvoicesWithoutTax"`,
+       SELECT value AS "allowInvoicesWithoutTax" FROM updated`,
       [workshopId, userId, parsed.data.allowInvoicesWithoutTax],
     );
     if (!result.rowCount) throw new ForbiddenException('Owner access required');

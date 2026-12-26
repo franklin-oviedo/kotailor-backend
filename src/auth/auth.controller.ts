@@ -107,8 +107,22 @@ export class AuthController {
     }
     const user = await this.identities.signIn(identity);
     const pendingInvitation = request.session.pendingInvitation;
+    const authorized = destination === AuthDestination.ClientPortal
+      ? await this.identities.hasCustomerAccess(user.id, pendingInvitation)
+      : await this.identities.hasWorkshopAccess(user.id, pendingInvitation);
+    if (!authorized) {
+      await new Promise<void>((resolve, reject) =>
+        request.session.destroy((error) => error ? reject(error) : resolve()),
+      );
+      response.clearCookie(SESSION_COOKIE, {
+        httpOnly: true, secure: this.config.production, sameSite: 'lax', path: '/',
+      });
+      this.failure(response, AuthenticationError.NoWorkshop, destination);
+      return;
+    }
     await regenerate(request.session);
     request.session.pendingInvitation = pendingInvitation;
+    request.session.authDestination = destination;
     request.session.userId = user.id;
     request.session.authenticatedUntil = Date.now() + SESSION_DURATION_MS;
     request.session.cookie.maxAge = SESSION_DURATION_MS;
@@ -124,6 +138,15 @@ export class AuthController {
     const userId = request.session.userId!;
     const user = await this.identities.findUser(userId);
     if (!user) throw new UnauthorizedException('User no longer exists');
+    const authorized = request.session.authDestination === AuthDestination.ClientPortal
+      ? await this.identities.hasCustomerAccess(userId, request.session.pendingInvitation)
+      : await this.identities.hasWorkshopAccess(userId, request.session.pendingInvitation);
+    if (!authorized) {
+      await new Promise<void>((resolve, reject) =>
+        request.session.destroy((error) => error ? reject(error) : resolve()),
+      );
+      throw new UnauthorizedException('no_workshop');
+    }
     return { user, workshops: await this.identities.memberships(userId),
       platformAdministrator: await this.identities.isPlatformAdministrator(userId),
       canCreateWorkshop: await this.identities.canCreateWorkshop(userId) };

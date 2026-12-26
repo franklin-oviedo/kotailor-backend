@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { invoiceCollectionCounts, invoiceCollectionJoin } from '../../src/invoices/invoice-collection.js';
 import { executiveReportQuerySchema } from '../../src/reports/reports.schema.js';
+import { productionReport, productionReportSql } from '../../src/reports/production-report.js';
 import { fail, id, withSession, type DatabaseFactory, type Env } from '../internal/common.js';
 import { execute } from './sql.js';
 
@@ -36,7 +37,7 @@ export function reportRoutes(factory: DatabaseFactory) {
     `;
     if (!access.length) return fail(404, 'Workshop or customer not found');
     const values = [workshop, filters.from, filters.to, filters.customerId ?? null, filters.status ?? null];
-    const [summary, monthly, statuses, customers, products] = await Promise.all([
+    const [summary, monthly, statuses, customers, products, production] = await Promise.all([
       execute<Record<string, unknown>>(db, `
         WITH selected_orders AS MATERIALIZED (
           SELECT o.id, o.customer_id, o.customer_name, o.catalog_name, o.status,
@@ -138,6 +139,7 @@ export function reportRoutes(factory: DatabaseFactory) {
       execute<Record<string, unknown>>(db, `
         SELECT o.catalog_name AS name, count(*)::int AS orders, sum(o.subtotal_cents + COALESCE(o.tax_cents, 0))::float8 AS "salesCents"
         FROM workshop_orders o WHERE ${orderFilter} GROUP BY o.catalog_name ORDER BY orders DESC, "salesCents" DESC, name LIMIT 5`, values),
+      execute<Parameters<typeof productionReport>[0]>(db, productionReportSql, values),
     ]);
     return c.json({
       summary: money(summary[0], ['salesCents', 'collectedCents', 'outstandingCents', 'invoicedCents',
@@ -147,6 +149,7 @@ export function reportRoutes(factory: DatabaseFactory) {
       topCustomers: customers.map((row) => money(row, ['salesCents'])),
       topProducts: products.map((row) => money(row, ['salesCents'])),
       inventoryCritical: null,
+      production: productionReport(production[0]),
     });
   }));
   return routes;

@@ -12,6 +12,7 @@ import {
   ParseUUIDPipe,
   Post,
   Put,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -20,6 +21,8 @@ import { z } from 'zod';
 import { SessionGuard } from '../auth/session.guard.js';
 import { CONFIGURATION, type Configuration } from '../config.js';
 import { Database } from '../database/database.js';
+import { queryPage } from '../database/pagination.js';
+import { CatalogCategory } from '../catalog/catalog.schema.js';
 import {
   measurementCatalog,
   measurementDraftSchema,
@@ -41,11 +44,63 @@ export class ClientPortalController {
     const result = await this.database.pool.query<{ id: string; name: string }>(
       `SELECT w.id, w.name FROM customer_account_links l
        JOIN workshops w ON w.id = l.workshop_id
-       WHERE l.user_id = $1 ORDER BY w.name, w.id LIMIT 101`,
+       WHERE l.user_id = $1 AND l.suspended_at IS NULL ORDER BY w.name, w.id LIMIT 101`,
       [request.session.userId],
     );
     if (!result.rowCount) throw new ForbiddenException('Customer account link required');
     return { workshops: result.rows.slice(0, 100), hasMore: result.rows.length > 100 };
+  }
+
+  @Get('workshops/:workshopId/contact')
+  @Header('Cache-Control', 'no-store')
+  async contact(@Req() request: Request, @Param('workshopId', ParseUUIDPipe) workshopId: string) {
+    const result = await this.database.pool.query(
+      `SELECT w.id, COALESCE(NULLIF(btrim(p.trade_name), ''), w.name) AS name,
+              NULLIF(btrim(p.phone), '') AS phone, NULLIF(btrim(p.email), '') AS email,
+              NULLIF(btrim(p.fiscal_address), '') AS address,
+              'data:' || p.logo_mime_type || ';base64,' ||
+                replace(encode(p.logo_bytes, 'base64'), chr(10), '') AS "logoDataUrl"
+       FROM customer_account_links l JOIN workshops w ON w.id = l.workshop_id
+       LEFT JOIN workshop_billing_profiles p ON p.workshop_id = w.id
+       WHERE l.workshop_id = $1 AND l.user_id = $2 AND l.suspended_at IS NULL`,
+      [workshopId, request.session.userId],
+    );
+    if (!result.rowCount) throw new NotFoundException('Workshop not found');
+    return result.rows[0];
+  }
+
+  @Get('workshops/:workshopId/catalog')
+  @Header('Cache-Control', 'no-store')
+  async catalog(
+    @Req() request: Request,
+    @Param('workshopId', ParseUUIDPipe) workshopId: string,
+    @Query('search') search: unknown, @Query('category') category: unknown,
+    @Query('page') page: unknown, @Query('pageSize') pageSize: unknown,
+  ) {
+    if (search !== undefined && (typeof search !== 'string' || search.length > 120)) {
+      throw new BadRequestException('Invalid search');
+    }
+    const parsedCategory = z.enum(CatalogCategory).optional().safeParse(category);
+    if (!parsedCategory.success) throw new BadRequestException('Invalid category');
+    const link = await this.database.pool.query<{ categories: CatalogCategory[] }>(
+      `SELECT ARRAY(SELECT DISTINCT category::text FROM garment_catalog
+                    WHERE workshop_id = l.workshop_id ORDER BY category::text) AS categories
+       FROM customer_account_links l WHERE l.workshop_id = $1 AND l.user_id = $2 AND l.suspended_at IS NULL`,
+      [workshopId, request.session.userId],
+    );
+    if (!link.rowCount) throw new NotFoundException('Workshop not found');
+    const term = typeof search === 'string' ? search.trim().replace(/[\\%_]/g, '\\$&') : '';
+    const { rows, ...result } = await queryPage(this.database.pool,
+      `SELECT id, name, category, base_price_cents::float8 AS "basePriceCents",
+              tax_treatment AS "taxTreatment", measurement_garments::text[] AS "measurementGarments"
+       FROM garment_catalog
+       WHERE workshop_id = $1 AND name ILIKE $2 AND ($4::text IS NULL OR category::text = $4)
+         AND EXISTS (SELECT 1 FROM customer_account_links WHERE workshop_id = $1 AND user_id = $3 AND suspended_at IS NULL)`,
+      [workshopId, `%${term}%`, request.session.userId, parsedCategory.data ?? null],
+      'name, id', page, pageSize,
+    );
+    return { items: rows, ...result, categories: link.rows[0].categories,
+      measurementCatalog: measurementCatalog.map(({ id, label }) => ({ id, label })) };
   }
 
   @Get('workshops/:workshopId/measurements')
@@ -75,7 +130,7 @@ export class ClientPortalController {
          WHERE workshop_id = l.workshop_id AND customer_id = l.customer_id
          ORDER BY garment, version DESC
        ) v ON true
-       WHERE l.workshop_id = $1 AND l.user_id = $2`,
+       WHERE l.workshop_id = $1 AND l.user_id = $2 AND l.suspended_at IS NULL`,
       [workshopId, request.session.userId],
     );
     if (!result.rowCount) throw new NotFoundException('Workshop not found');
@@ -106,7 +161,7 @@ export class ClientPortalController {
       `SELECT w.name AS "workshopName", d.measurements, d.revision
        FROM customer_account_links l JOIN workshops w ON w.id = l.workshop_id
        LEFT JOIN client_measurement_drafts d ON d.customer_id = l.customer_id AND d.garment = $3
-       WHERE l.workshop_id = $1 AND l.user_id = $2`,
+       WHERE l.workshop_id = $1 AND l.user_id = $2 AND l.suspended_at IS NULL`,
       [workshopId, request.session.userId, garment],
     );
     if (!result.rowCount) throw new NotFoundException('Workshop not found');
@@ -137,7 +192,7 @@ export class ClientPortalController {
       await client.query('BEGIN');
       const link = await client.query<{ customer_id: string }>(
         `SELECT customer_id FROM customer_account_links
-         WHERE workshop_id = $1 AND user_id = $2 FOR UPDATE`,
+         WHERE workshop_id = $1 AND user_id = $2 AND suspended_at IS NULL FOR UPDATE`,
         [workshopId, request.session.userId],
       );
       if (!link.rowCount) throw new NotFoundException('Workshop not found');
@@ -185,7 +240,7 @@ export class ClientPortalController {
     try {
       await client.query('BEGIN');
       const link = await client.query<{ customer_id: string }>(
-        `SELECT customer_id FROM customer_account_links WHERE workshop_id = $1 AND user_id = $2 FOR UPDATE`,
+        `SELECT customer_id FROM customer_account_links WHERE workshop_id = $1 AND user_id = $2 AND suspended_at IS NULL FOR UPDATE`,
         [workshopId, request.session.userId],
       );
       if (!link.rowCount) throw new NotFoundException('Workshop not found');
@@ -255,7 +310,7 @@ export class ClientPortalController {
          FROM client_measurement_submissions s
          JOIN customer_account_links l ON l.customer_id = s.customer_id AND l.workshop_id = s.workshop_id
          JOIN workshops w ON w.id = s.workshop_id
-         WHERE s.id = $1 AND s.workshop_id = $2 AND l.user_id = $3 AND s.submitted_by = $3`,
+         WHERE s.id = $1 AND s.workshop_id = $2 AND l.user_id = $3 AND l.suspended_at IS NULL AND s.submitted_by = $3`,
       [submissionId, workshopId, request.session.userId],
     );
     if (!result.rowCount) throw new NotFoundException('Submission not found');

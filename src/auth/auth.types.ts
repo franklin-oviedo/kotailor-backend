@@ -8,6 +8,7 @@ export enum AuthenticationError {
   Cancelled = 'cancelled',
   InvalidFlow = 'invalid_flow',
   GoogleUnavailable = 'google_unavailable',
+  NoWorkshop = 'no_workshop',
 }
 
 export enum AuthDestination {

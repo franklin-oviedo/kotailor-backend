@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { Database } from '../database/database.js';
 import { queryPage } from '../database/pagination.js';
 import { renderThermalTicket, type ThermalTicket } from '../documents/thermal-ticket.js';
+import { formatDop } from '../documents/money.js';
 import { invoiceCollectionCounts, invoiceCollectionFields, invoiceCollectionJoin } from '../invoices/invoice-collection.js';
 import { PaymentKind, PaymentMethod, paymentInputSchema } from './payments.schema.js';
 
@@ -15,7 +16,6 @@ const paymentMethodLabels: Record<PaymentMethod, string> = {
   [PaymentMethod.Card]: 'Tarjeta',
   [PaymentMethod.Other]: 'Otro',
 };
-const receiptMoney = new Intl.NumberFormat('es-DO', { style: 'currency', currency: 'DOP' });
 
 function taxBreakdownSql(positiveOnly = false): string {
   const groups = [
@@ -126,7 +126,7 @@ export class PaymentsService {
       customer: payment.customer,
       logo: payment.logoMime && payment.logoBytes ? { mime: payment.logoMime, bytes: payment.logoBytes } : null,
       facts,
-      totals: [{ label: refund ? 'Monto devuelto' : 'Monto pagado', value: receiptMoney.format(payment.amountCents / 100), emphasis: true }],
+      totals: [{ label: refund ? 'Monto devuelto' : 'Monto pagado', value: formatDop(payment.amountCents), emphasis: true }],
     };
     return renderThermalTicket(ticket);
   }

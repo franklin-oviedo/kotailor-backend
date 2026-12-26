@@ -2,10 +2,11 @@ import { getCookie } from 'hono/cookie';
 import type { Context } from 'hono';
 import { readAuthConfig } from '../auth/config.js';
 import { readSessionId } from '../auth/cookie.js';
-import { SESSION_COOKIE, type SessionData } from '../auth/types.js';
+import { SESSION_COOKIE, SESSION_DURATION_MS, type SessionData } from '../auth/types.js';
 import { createDatabase } from '../database.js';
 import type { WorkerBindings } from '../index.js';
 import type { WorkshopsDatabase } from '../workshops/service.js';
+import { isPrivacyReviewWrite } from '../../src/subscriptions/subscription-write-policy.js';
 
 export type Env = { Bindings: WorkerBindings };
 export type Database = WorkshopsDatabase;
@@ -58,6 +59,7 @@ export async function membership(db: Database, user: string, workshop: string): 
 export async function withSession(
   c: Context<Env>, factory: DatabaseFactory,
   handler: (db: Database, user: string, origin: string, sessionId: string) => Promise<Response>,
+  allowCustomer = false,
 ): Promise<Response> {
   c.header('Cache-Control', 'no-store');
   let db: Database | undefined;
@@ -67,10 +69,33 @@ export async function withSession(
     const sid = readSessionId(getCookie(c, SESSION_COOKIE), config.sessionSecret);
     const rows = sid ? await db.$queryRaw<{ sess: SessionData }[]>`
       SELECT sess FROM sessions WHERE sid = ${sid} AND expire >= to_timestamp(${Math.floor(Date.now() / 1000)})
+      AND (sess->>'authDestination' IS DISTINCT FROM 'client_portal' OR EXISTS (
+        SELECT 1 FROM app_users u WHERE u.id::text = sess->>'userId'
+          AND CASE WHEN json_typeof(sess->'authenticatedUntil') = 'number'
+            THEN (sess->>'authenticatedUntil')::numeric - ${SESSION_DURATION_MS} > u.portal_sessions_revoked_at_ms
+            ELSE false END
+      ))
+      AND (
+        EXISTS (SELECT 1 FROM workshop_memberships m WHERE m.user_id::text = sess->>'userId')
+        OR (${allowCustomer}::boolean AND EXISTS (
+          SELECT 1 FROM customer_account_links l WHERE l.user_id::text = sess->>'userId' AND l.suspended_at IS NULL
+        ))
+      )
     ` : [];
     const session = rows[0]?.sess;
     if (!sid || !session?.userId || !session.authenticatedUntil || session.authenticatedUntil <= Date.now()) {
       return fail(401, 'Sign in with Google to continue');
+    }
+    const workshopId = c.req.param('workshopId');
+    const subscriptionControl = c.req.path.includes('/subscription/');
+    if (workshopId && ['POST','PUT','PATCH','DELETE'].includes(c.req.method) && !subscriptionControl
+      && !isPrivacyReviewWrite(c.req.method, c.req.path)) {
+      const writable = await db.$queryRaw<{ writable: boolean }[]>`
+        SELECT COALESCE(workshop_subscription_can_write(${workshopId}::uuid), false) AS writable
+      `;
+      if (!writable[0]?.writable) {
+        return fail(409, 'Subscription is expired or read-only');
+      }
     }
     return await handler(db, session.userId, config.frontendOrigin, sid);
   } catch (error) {
@@ -90,6 +115,12 @@ export async function withSession(
       }
     }
   }
+}
+export function withPortalSession(
+  c: Context<Env>, factory: DatabaseFactory,
+  handler: (db: Database, user: string, origin: string, sessionId: string) => Promise<Response>,
+): Promise<Response> {
+  return withSession(c, factory, handler, true);
 }
 export function origin(c: Context<Env>, allowed: string): void {
   if (c.req.header('Origin') !== allowed) fail(403, 'Invalid request origin');

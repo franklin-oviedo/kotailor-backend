@@ -1,5 +1,4 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
@@ -12,6 +11,8 @@ import { GoogleCalendarOAuth } from '../src/calendar/google-calendar-oauth.js';
 import { CONFIGURATION, readConfiguration, type Configuration } from '../src/config.js';
 import { Database } from '../src/database/database.js';
 import { configureHttp } from '../src/http.js';
+import { createSessionFixture } from './session-fixture.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -48,7 +49,7 @@ databaseSuite('Calendar authorization endpoints', () => {
   };
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     config = {
       ...readConfiguration(), calendar: {
         redirectUri: 'http://localhost:3000/api/calendar/google/callback',
@@ -71,17 +72,12 @@ databaseSuite('Calendar authorization endpoints', () => {
     configureHttp(app, module.get<Configuration>(CONFIGURATION));
     database = app.get(Database);
     await app.init();
+    await createSessionFixture(database, subjects.map((subject, index) => ({
+      subject, email: `${subject}@example.invalid`, name: index === 0 ? 'manager' : 'other',
+    })));
   });
 
   afterAll(async () => {
-    if (database) {
-      if (workshops.length) await database.pool.query('DELETE FROM workshops WHERE id = ANY($1::uuid[])', [workshops]);
-      await database.pool.query(
-        `DELETE FROM sessions WHERE sess->>'userId' IN
-         (SELECT id::text FROM app_users WHERE google_subject = ANY($1::text[]))`, [subjects],
-      );
-      await database.pool.query('DELETE FROM app_users WHERE google_subject = ANY($1::text[])', [subjects]);
-    }
     if (app) await app.close();
   });
 

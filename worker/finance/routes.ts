@@ -3,6 +3,8 @@ import type { Database as LegacyDatabase } from '../../src/database/database.js'
 import { thermalTicketCsp } from '../../src/documents/thermal-ticket.js';
 import { InvoicesService } from '../../src/invoices/invoices.service.js';
 import { PaymentsService } from '../../src/payments/payments.service.js';
+import { InventoryService } from '../../src/inventory/inventory.service.js';
+import { ProductionCostsService } from '../../src/inventory/production-costs.service.js';
 import { body, defaultFactory, fail, HttpError, id, origin, query, withSession, type Database as WorkerDatabase, type DatabaseFactory, type Env } from '../internal/common.js';
 import { PrismaPgPool } from './pg-adapter.js';
 
@@ -10,7 +12,12 @@ function services(db: WorkerDatabase) {
   const legacy = Object.assign(Object.create(null), {
     pool: new PrismaPgPool(db),
   }) as LegacyDatabase;
-  return { invoices: new InvoicesService(legacy), payments: new PaymentsService(legacy) };
+  return {
+    invoices: new InvoicesService(legacy),
+    payments: new PaymentsService(legacy),
+    inventory: new InventoryService(legacy),
+    costs: new ProductionCostsService(legacy),
+  };
 }
 
 async function perform<T>(operation: () => Promise<T>): Promise<T> {
@@ -148,6 +155,101 @@ export function createFinanceRoutes(factory: DatabaseFactory = defaultFactory) {
     const payload = await body(c);
     const { payments } = services(db);
     return respond(c, () => payments.createInvoice(workshop, user, invoice, payload), 201);
+  }));
+
+  routes.get(`${root}/expense-categories`, (c) => withSession(c, factory, async (db, user) => {
+    const { inventory } = services(db);
+    return respond(c, () => inventory.listCategories(id(c, 'workshopId'), user));
+  }));
+  routes.post(`${root}/expense-categories`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    origin(c, frontend);
+    const payload = await body(c);
+    const { inventory } = services(db);
+    return respond(c, () => inventory.createCategory(workshop, user, payload), 201);
+  }));
+  routes.get(`${root}/expenses`, (c) => withSession(c, factory, async (db, user) => {
+    const { inventory } = services(db);
+    return respond(c, () => inventory.listExpenses(id(c, 'workshopId'), user));
+  }));
+  routes.post(`${root}/expenses`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    origin(c, frontend);
+    const payload = await body(c);
+    const { inventory } = services(db);
+    return respond(c, () => inventory.createExpense(workshop, user, payload), 201);
+  }));
+  routes.get(`${root}/inventory/materials`, (c) => withSession(c, factory, async (db, user) => {
+    const { inventory } = services(db);
+    return respond(c, () => inventory.listMaterials(id(c, 'workshopId'), user));
+  }));
+  routes.post(`${root}/inventory/materials`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    origin(c, frontend);
+    const payload = await body(c);
+    const { inventory } = services(db);
+    return respond(c, () => inventory.createMaterial(workshop, user, payload), 201);
+  }));
+  routes.get(`${root}/inventory/receipts`, (c) => withSession(c, factory, async (db, user) => {
+    const { inventory } = services(db);
+    return respond(c, () => inventory.listReceipts(id(c, 'workshopId'), user));
+  }));
+  routes.post(`${root}/inventory/receipts`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    origin(c, frontend);
+    const payload = await body(c);
+    const { inventory } = services(db);
+    return respond(c, () => inventory.confirmReceipt(workshop, user, payload), 201);
+  }));
+  routes.get(`${root}/inventory/receipts/:receiptId`, (c) => withSession(c, factory, async (db, user) => {
+    const { inventory } = services(db);
+    return respond(c, () => inventory.receiptDetail(
+      id(c, 'workshopId'), user, id(c, 'receiptId'),
+    ));
+  }));
+  routes.post(`${root}/inventory/receipts/:receiptId/payments`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    const receipt = id(c, 'receiptId');
+    origin(c, frontend);
+    const payload = await body(c);
+    const { inventory } = services(db);
+    return respond(c, () => inventory.createSupplierPayment(workshop, user, receipt, payload), 201);
+  }));
+  routes.get(`${root}/inventory/materials/:materialId/movements`, (c) => withSession(c, factory, async (db, user) => {
+    const { inventory } = services(db);
+    return respond(c, () => inventory.listMovements(
+      id(c, 'workshopId'), user, id(c, 'materialId'),
+    ));
+  }));
+  routes.post(`${root}/inventory/materials/:materialId/adjustments`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    const material = id(c, 'materialId');
+    origin(c, frontend);
+    const payload = await body(c);
+    const { inventory } = services(db);
+    return respond(c, () => inventory.adjustMaterial(workshop, user, material, payload), 201);
+  }));
+
+  routes.get(`${root}/orders/:orderId/production-costs`, (c) => withSession(c, factory, async (db, user) => {
+    const { costs } = services(db);
+    return respond(c, () => costs.list(id(c, 'workshopId'), user, id(c, 'orderId'), query(c, 'page'), query(c, 'pageSize')));
+  }));
+  routes.post(`${root}/orders/:orderId/production-costs`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    const order = id(c, 'orderId');
+    origin(c, frontend);
+    const payload = await body(c);
+    const { costs } = services(db);
+    return respond(c, () => costs.create(workshop, user, order, payload), 201);
+  }));
+  routes.post(`${root}/orders/:orderId/production-costs/:costId/reverse`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    const order = id(c, 'orderId');
+    const cost = id(c, 'costId');
+    origin(c, frontend);
+    const payload = await body(c);
+    const { costs } = services(db);
+    return respond(c, () => costs.reverse(workshop, user, order, cost, payload), 201);
   }));
 
   routes.get(`${root}/orders/:orderId/payments`, (c) => withSession(c, factory, async (db, user) => {

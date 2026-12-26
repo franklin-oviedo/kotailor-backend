@@ -48,6 +48,8 @@ jobs:
       - run: npm ci
       - run: npm run db:migrate
       - run: npm test
+      - run: npm run test:worker
+      - run: npm run worker:smoke
       - run: npm run test:e2e
       - run: npm run lint
       - run: npm run build

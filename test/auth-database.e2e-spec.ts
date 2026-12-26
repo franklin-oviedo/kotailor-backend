@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
@@ -8,6 +7,7 @@ import { GoogleIdentityProvider } from '../src/auth/google-identity.js';
 import { CONFIGURATION, readConfiguration, type Configuration } from '../src/config.js';
 import { Database } from '../src/database/database.js';
 import { configureHttp } from '../src/http.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -16,7 +16,15 @@ databaseSuite('Google session with PostgreSQL', () => {
   let database: Database;
   let config: Configuration;
   const subject = `integration-test-${randomUUID()}`;
-  const workshopIds: string[] = [];
+  const recipientSubject = `${subject}-recipient`;
+  const defaultIdentity = {
+    subject, email: 'integration-test@example.invalid', name: 'Integration test',
+  };
+  const invitedIdentity = {
+    subject: recipientSubject, email: 'new-creator@example.invalid', name: 'New creator',
+  };
+  let callbackIdentity = defaultIdentity;
+  let authenticationWorkshop: string;
   const flow = {
     state: 'test-state',
     nonce: 'test-nonce',
@@ -25,45 +33,34 @@ databaseSuite('Google session with PostgreSQL', () => {
   };
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     config = readConfiguration();
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(GoogleIdentityProvider)
       .useValue({
         begin: () => ({ flow, url: 'https://accounts.google.com/test' }),
-        verify: async () => ({
-          subject,
-          email: 'integration-test@example.invalid',
-          name: 'Integration test',
-        }),
+        verify: async () => callbackIdentity,
       })
       .compile();
     app = module.createNestApplication<NestExpressApplication>();
     configureHttp(app, module.get<Configuration>(CONFIGURATION));
     database = app.get(Database);
     await app.init();
+    const identity = await database.pool.query(
+      `INSERT INTO app_users (google_subject, email, display_name)
+       VALUES ($1, 'integration-test@example.invalid', 'Integration test') RETURNING id`, [subject],
+    );
+    const workshop = await database.pool.query("INSERT INTO workshops (name) VALUES ('Authentication fixture') RETURNING id");
+    authenticationWorkshop = workshop.rows[0].id as string;
+    await database.pool.query(
+      "INSERT INTO workshop_memberships (workshop_id, user_id, role) VALUES ($1, $2, 'owner')",
+      [authenticationWorkshop, identity.rows[0].id],
+    );
   });
 
+  beforeEach(() => { callbackIdentity = defaultIdentity; });
+
   afterAll(async () => {
-    if (database) {
-      await database.pool.query(
-        `DELETE FROM workshop_creation_grants WHERE user_id IN
-         (SELECT id FROM app_users WHERE google_subject = $1)`, [subject],
-      );
-      await database.pool.query(
-        `DELETE FROM administrator_invitations WHERE created_by IN
-         (SELECT id FROM app_users WHERE google_subject = $1)`, [subject],
-      );
-      if (workshopIds.length) {
-        await database.pool.query('DELETE FROM workshops WHERE id = ANY($1::uuid[])', [workshopIds]);
-      }
-      await database.pool.query(
-        `DELETE FROM sessions WHERE sess->>'userId' IN
-         (SELECT id::text FROM app_users WHERE google_subject = $1)`,
-        [subject],
-      );
-      await database.pool.query('DELETE FROM app_users WHERE google_subject = ANY($1::text[])', [[subject, `${subject}-same-name`]]);
-    }
     if (app) await app.close();
   });
 
@@ -73,7 +70,7 @@ databaseSuite('Google session with PostgreSQL', () => {
     await browser.get('/api/auth/google/callback?state=test-state&code=test-code').expect(302);
     const me = await browser.get('/api/auth/me').expect(200);
     expect(me.body.user.email).toBe('integration-test@example.invalid');
-    expect(me.body.workshops).toEqual([]);
+    expect(me.body.workshops).toEqual([{ id: authenticationWorkshop, name: 'Authentication fixture', role: 'owner' }]);
     const stored = await database.pool.query(
       "SELECT 1 FROM sessions WHERE sess->>'userId' = $1",
       [me.body.user.id],
@@ -94,7 +91,7 @@ databaseSuite('Google session with PostgreSQL', () => {
     await issuer.get('/api/auth/google/callback?state=test-state&code=test-code').expect(302);
     const me = await issuer.get('/api/auth/me').expect(200);
     const url = '/api/admin/invitations';
-    const invite = { kind: 'authorize_creator', email: 'integration-test@example.invalid' };
+    const invite = { kind: 'authorize_creator', email: invitedIdentity.email };
     await issuer.post(url).set('Origin', config.frontendOrigin).send(invite).expect(403);
     await database.pool.query('INSERT INTO platform_administrators (user_id) VALUES ($1)', [me.body.user.id]);
     await issuer.post(url).set('Origin', 'https://other.invalid').send(invite).expect(403);
@@ -109,17 +106,20 @@ databaseSuite('Google session with PostgreSQL', () => {
     expect(stored.rows[0].lifetime.days).toBe(7);
     const recipient = request.agent(app.getHttpServer());
     await recipient.post('/api/invitations/stage').set('Origin', config.frontendOrigin).send({ token }).expect(201);
+    callbackIdentity = invitedIdentity;
     await recipient.get('/api/auth/google').expect(302);
     await recipient.get('/api/auth/google/callback?state=test-state&code=test-code')
       .expect(302).expect('Location', `${config.frontendOrigin}/invitacion`);
     await recipient.get('/api/invitations/pending').expect(200);
+    const unaffiliated = await recipient.get('/api/auth/me').expect(200);
+    expect(unaffiliated.body.workshops).toEqual([]);
+    expect(unaffiliated.body.canCreateWorkshop).toBe(false);
     await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin).expect(201);
     const granted = await recipient.get('/api/auth/me').expect(200);
     expect(granted.body.canCreateWorkshop).toBe(true);
     await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin).expect(403);
-    const created = await recipient.post('/api/workshops').set('Origin', config.frontendOrigin)
+    await recipient.post('/api/workshops').set('Origin', config.frontendOrigin)
       .send({ name: 'Invitation test workshop' }).expect(201);
-    workshopIds.push(created.body.id);
     const consumed = await recipient.get('/api/auth/me').expect(200);
     expect(consumed.body.canCreateWorkshop).toBe(false);
     await recipient.post('/api/workshops').set('Origin', config.frontendOrigin)
@@ -158,7 +158,6 @@ databaseSuite('Google session with PostgreSQL', () => {
       [me.body.user.id],
     );
     const workshopId = created.rows[0].workshop_id as string;
-    workshopIds.push(workshopId);
     const token = new URL(issued.body.link).hash.slice(1);
     await browser.post('/api/invitations/stage').set('Origin', config.frontendOrigin).send({ token }).expect(201);
     await database.pool.query('DELETE FROM platform_administrators WHERE user_id = $1', [me.body.user.id]);
@@ -193,7 +192,6 @@ databaseSuite('Google session with PostgreSQL', () => {
       "INSERT INTO workshops (name) VALUES ('Catalog owned'), ('Catalog foreign') RETURNING id",
     );
     const [owned, foreign] = created.rows.map((row: { id: string }) => row.id);
-    workshopIds.push(owned, foreign);
     await database.pool.query(
       "INSERT INTO workshop_memberships (workshop_id, user_id, role) VALUES ($1, $2, 'owner')",
       [owned, me.body.user.id],
@@ -246,7 +244,6 @@ databaseSuite('Google session with PostgreSQL', () => {
     await browser.get('/api/auth/google/callback?state=test-state&code=test-code').expect(302);
     const me = await browser.get('/api/auth/me').expect(200);
     const workshop = (await database.pool.query("INSERT INTO workshops (name) VALUES ('Laundry test') RETURNING id")).rows[0].id;
-    workshopIds.push(workshop);
     await database.pool.query("INSERT INTO workshop_memberships (workshop_id, user_id, role) VALUES ($1, $2, 'owner')",
       [workshop, me.body.user.id]);
     const customer = (await database.pool.query(
@@ -280,7 +277,6 @@ databaseSuite('Google session with PostgreSQL', () => {
       "INSERT INTO workshops (name) VALUES ('Order owned'), ('Order foreign') RETURNING id",
     );
     const [owned, foreign] = workshops.rows.map((row: { id: string }) => row.id);
-    workshopIds.push(owned, foreign);
     await database.pool.query(
       "INSERT INTO workshop_memberships (workshop_id, user_id, role) VALUES ($1, $2, 'owner')",
       [owned, me.body.user.id],
@@ -565,7 +561,6 @@ databaseSuite('Google session with PostgreSQL', () => {
     const created = await database.pool.query(
       "INSERT INTO workshops (name) VALUES ('Integration owned'), ('Integration foreign') RETURNING id",
     );
-    workshopIds.push(...created.rows.map((row: { id: string }) => row.id));
     const [owned, foreign] = created.rows.map((row: { id: string }) => row.id);
     await database.pool.query(
       "INSERT INTO workshop_memberships (workshop_id, user_id, role) VALUES ($1, $2, 'owner')",

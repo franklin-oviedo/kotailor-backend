@@ -42,7 +42,7 @@ export class AppointmentsService {
       this.database.pool.query<{ id: string; name: string }>(
         `SELECT c.id, c.name FROM customer_account_links l
          JOIN customers c ON c.id = l.customer_id AND c.workshop_id = l.workshop_id
-         WHERE l.workshop_id = $1 AND l.user_id = $2 ORDER BY c.name, c.id`,
+         WHERE l.workshop_id = $1 AND l.user_id = $2 AND l.suspended_at IS NULL ORDER BY c.name, c.id`,
         [workshopId, userId],
       ),
       this.database.pool.query<{ id: string; name: string }>(
@@ -63,7 +63,7 @@ export class AppointmentsService {
     const access = actor === AppointmentActor.Workshop
       ? `SELECT NULL::uuid AS customer_id FROM workshop_memberships
          WHERE workshop_id = $1 AND user_id = $2 AND role IN ('owner', 'manager')`
-      : `SELECT customer_id FROM customer_account_links WHERE workshop_id = $1 AND user_id = $2`;
+      : `SELECT customer_id FROM customer_account_links WHERE workshop_id = $1 AND user_id = $2 AND suspended_at IS NULL`;
     const values = [workshopId, userId, parsed.data.from, parsed.data.to];
     const result = await this.database.pool.query(`SELECT 1 FROM (${access}) allowed LIMIT 1`, values.slice(0, 2));
     if (!result.rowCount) throw new NotFoundException('Appointment access denied');
@@ -196,7 +196,7 @@ export class AppointmentsService {
       )
       : await client.query(
         `SELECT 1 FROM customer_account_links
-         WHERE workshop_id = $1 AND user_id = $2 AND customer_id = $3 FOR SHARE`, [workshopId, userId, customerId],
+         WHERE workshop_id = $1 AND user_id = $2 AND customer_id = $3 AND suspended_at IS NULL FOR SHARE`, [workshopId, userId, customerId],
       );
     if (!result.rowCount) throw new NotFoundException('Appointment access denied');
   }
@@ -211,7 +211,7 @@ export class AppointmentsService {
       : await client.query(
         `SELECT 1 FROM appointments a JOIN customer_account_links l
            ON l.workshop_id = a.workshop_id AND l.customer_id = a.customer_id
-         WHERE a.workshop_id = $1 AND l.user_id = $2 AND a.id = $3 FOR SHARE OF l`, [workshopId, userId, id],
+         WHERE a.workshop_id = $1 AND l.user_id = $2 AND a.id = $3 AND l.suspended_at IS NULL FOR SHARE OF l`, [workshopId, userId, id],
       );
     if (!result.rowCount) throw new NotFoundException('Appointment access denied');
   }

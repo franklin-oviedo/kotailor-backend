@@ -1,6 +1,5 @@
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { AppointmentActor, AppointmentKind } from '../src/appointments/appointments.schema.js';
 import { AppointmentsService } from '../src/appointments/appointments.service.js';
 import { CalendarConnectionService } from '../src/calendar/calendar-connection.service.js';
@@ -11,6 +10,7 @@ import { CalendarTokenCipher } from '../src/calendar/calendar-token-cipher.js';
 import { CalendarEventRemoval, GoogleCalendarEvents } from '../src/calendar/google-calendar-events.js';
 import { readConfiguration } from '../src/config.js';
 import { Database } from '../src/database/database.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -27,7 +27,7 @@ databaseSuite('Calendar move recovery', () => {
   const subject = `calendar-move-${randomUUID()}`;
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     const config = readConfiguration();
     database = new Database(config);
     appointments = new AppointmentsService(database);
@@ -66,13 +66,7 @@ databaseSuite('Calendar move recovery', () => {
   afterEach(() => vi.restoreAllMocks());
 
   afterAll(async () => {
-    if (!database) return;
-    try {
-      if (workshopId) await database.pool.query('DELETE FROM workshops WHERE id = $1', [workshopId]);
-      await database.pool.query('DELETE FROM app_users WHERE google_subject = $1', [subject]);
-    } finally {
-      await database.onModuleDestroy();
-    }
+    if (database) await database.onModuleDestroy();
   });
 
   it('copies before removing, resumes a failed deletion and freezes conflicting changes', async () => {

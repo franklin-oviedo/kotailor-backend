@@ -22,10 +22,22 @@ export function orderWriteRoutes(factory: DatabaseFactory) {
           AND role = 'owner' FOR UPDATE
       `;
       if (!membership.length) return fail(403, 'Owner access required');
+      const current = await tx.$queryRaw<{ rate: number | null }[]>`
+        SELECT itbis_basis_points AS rate FROM workshops WHERE id = ${workshop}::uuid FOR UPDATE
+      `;
       const rows = await tx.$queryRaw<{ itbisBasisPoints: number | null }[]>`
         UPDATE workshops SET itbis_basis_points = ${parsed.data.itbisBasisPoints}::int
         WHERE id = ${workshop}::uuid RETURNING itbis_basis_points AS "itbisBasisPoints"
       `;
+      if (current[0].rate !== parsed.data.itbisBasisPoints) {
+        await tx.$queryRaw<unknown[]>`
+          INSERT INTO workshop_audit_events
+            (workshop_id, actor_id, action, entity_id, changed_fields, previous_integer, next_integer)
+          VALUES (${workshop}::uuid, ${user}::uuid, 'workshop.order_tax_settings_updated', ${workshop}::uuid,
+            ARRAY['itbisBasisPoints'], ${current[0].rate}::int, ${parsed.data.itbisBasisPoints}::int)
+          RETURNING id
+        `;
+      }
       return rows[0];
     }, txOptions);
     return c.json(result);
@@ -148,6 +160,12 @@ export function orderWriteRoutes(factory: DatabaseFactory) {
           ${responsibleName}, ${user}::uuid, ${requestId}::uuid, ${requestHash}, ${input.responsibleId}::uuid, ${quantity}::int)
         RETURNING id, number
       `;
+      const usage = await tx.$queryRaw<{ allowed: boolean }[]>`
+        SELECT workshop_record_monthly_order(
+          ${workshop}::uuid, ${created[0].id}::uuid, ${requestId}::uuid
+        ) AS allowed
+      `;
+      if (!usage[0]?.allowed) return fail(409, 'Monthly order limit reached or subscription is read-only');
       return created[0];
     }, txOptions);
     return c.json(result, 201);

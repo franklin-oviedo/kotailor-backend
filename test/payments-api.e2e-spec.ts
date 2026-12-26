@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
@@ -9,6 +8,8 @@ import { CONFIGURATION, type Configuration } from '../src/config.js';
 import { Database } from '../src/database/database.js';
 import { configureHttp } from '../src/http.js';
 import { pdfText } from './pdf-text.js';
+import { createSessionFixture } from './session-fixture.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -21,7 +22,7 @@ databaseSuite('Payment HTTP endpoints', () => {
   const flow = { state: 'test-state', nonce: 'test-nonce', verifier: 'test-verifier', expiresAt: Date.now() + 600000 };
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(GoogleIdentityProvider).useValue({
         begin: () => ({ flow, url: 'https://accounts.google.com/test' }),
@@ -32,20 +33,12 @@ databaseSuite('Payment HTTP endpoints', () => {
     configureHttp(app, config);
     database = app.get(Database);
     await app.init();
+    await createSessionFixture(database, [
+      { subject, email: `${subject}@example.invalid`, name: 'Test' },
+    ]);
   });
 
   afterAll(async () => {
-    if (database) {
-      if (workshopId) {
-        await database.pool.query('DELETE FROM order_payments WHERE workshop_id = $1', [workshopId]);
-        await database.pool.query('DELETE FROM workshops WHERE id = $1', [workshopId]);
-      }
-      await database.pool.query(
-        `DELETE FROM sessions WHERE sess->>'userId' IN
-         (SELECT id::text FROM app_users WHERE google_subject = $1)`, [subject],
-      );
-      await database.pool.query('DELETE FROM app_users WHERE google_subject = $1', [subject]);
-    }
     if (app) await app.close();
   });
 
@@ -403,7 +396,6 @@ databaseSuite('Payment HTTP endpoints', () => {
     await assertCollection(installments, 'partial', 400_000, 600_000);
     const thermal = await browser.get(`${invoiceUrl}/${installments.id}/ticket`).expect(200)
       .expect('Content-Type', /text\/html/).expect('Content-Security-Policy', /script-src 'sha256-/);
-    expect(thermal.text).toContain('PAGO PARCIAL');
     expect(thermal.text).toContain('Monto pagado');
     expect(thermal.text).toContain('Monto pendiente');
     expect(thermal.text).not.toContain('<dt>ITBIS</dt>');
@@ -572,7 +564,6 @@ databaseSuite('Payment HTTP endpoints', () => {
     expect(ticket.text).toContain('Logo de la sastrería');
     expect(ticket.text).not.toContain('Sello de la sastrería');
     expect(ticket.text).not.toContain('DGII');
-    expect(ticket.text).toContain('class="status">Estado: <strong>EMITIDA</strong>');
     const header = ticket.text.slice(ticket.text.indexOf('<header>'), ticket.text.indexOf('</header>'));
     expect(header).not.toContain('Sello de la sastrería');
     for (const value of Object.values({ ...original, tradeName: 'Marca Vigente' })) expect(header).toContain(value);

@@ -16,6 +16,7 @@ export function configureHttp(app: NestExpressApplication, config: Configuration
   app.setGlobalPrefix('api');
   app.use(helmet());
   app.use('/api/workshops/:workshopId/billing-profile', json({ limit: '180kb' }));
+  app.use('/api/public/requests', json({ limit: '8kb' }));
   // Nest detects the route-specific parser and otherwise skips its default JSON parser.
   app.use(json());
   app.use(session({

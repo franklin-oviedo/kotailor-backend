@@ -10,6 +10,12 @@ describe('ReportsService', () => {
   beforeEach(() => {
     query = vi.fn().mockImplementation((sql: string) => {
       if (sql.includes('FROM workshop_memberships m')) return Promise.resolve({ rowCount: 1, rows: [{}] });
+      if (sql.includes('FROM order_production_costs c')
+        && sql.includes('WITH selected_orders AS MATERIALIZED')) return Promise.resolve({ rows: [{
+        netSalesCents: '10000', directCostsCents: '3000', materialCostsCents: '1000',
+        laborCostsCents: '1000', externalCostsCents: '500', otherCostsCents: '500',
+        workshopExpensesCents: '1000',
+      }] });
       if (sql.includes('WITH selected_orders AS MATERIALIZED')) {
         return Promise.resolve({ rows: [{
           salesCents: 10000, collectedCents: 4000, outstandingCents: 6000, invoicedCents: 10000,

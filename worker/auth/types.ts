@@ -26,5 +26,7 @@ export interface AuthStore {
   memberships(id: string): Promise<Membership[]>;
   isPlatformAdministrator(id: string): Promise<boolean>;
   canCreateWorkshop(id: string): Promise<boolean>;
+  hasWorkshopAccess(id: string, pendingInvitation: string | undefined): Promise<boolean>;
+  hasCustomerAccess(id: string, pendingInvitation: string | undefined): Promise<boolean>;
   close(): Promise<void>;
 }

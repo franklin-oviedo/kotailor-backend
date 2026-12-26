@@ -21,7 +21,7 @@ async function authorize(tx: SqlClient, workshop: string, user: string, actor: A
       AND role IN ('owner', 'manager') FOR SHARE`
     : await tx.$queryRaw<unknown[]>`
       SELECT 1 FROM customer_account_links WHERE workshop_id = ${workshop}::uuid AND user_id = ${user}::uuid
-      AND customer_id = ${customer}::uuid FOR SHARE`;
+      AND customer_id = ${customer}::uuid AND suspended_at IS NULL FOR SHARE`;
   if (!rows.length) fail(404, 'Appointment access denied');
 }
 async function authorizeAppointment(tx: SqlClient, workshop: string, user: string, actor: Actor, appointment: string) {
@@ -32,7 +32,7 @@ async function authorizeAppointment(tx: SqlClient, workshop: string, user: strin
         AND m.role IN ('owner', 'manager') FOR SHARE OF m`
     : await tx.$queryRaw<unknown[]>`
       SELECT 1 FROM appointments a JOIN customer_account_links l ON l.workshop_id = a.workshop_id AND l.customer_id = a.customer_id
-      WHERE a.workshop_id = ${workshop}::uuid AND l.user_id = ${user}::uuid AND a.id = ${appointment}::uuid FOR SHARE OF l`;
+      WHERE a.workshop_id = ${workshop}::uuid AND l.user_id = ${user}::uuid AND a.id = ${appointment}::uuid AND l.suspended_at IS NULL FOR SHARE OF l`;
   if (!rows.length) fail(404, 'Appointment access denied');
 }
 async function noCalendarMove(tx: SqlClient, workshop: string) {
@@ -82,7 +82,7 @@ export class AppointmentsService {
       this.db.$queryRaw<{ id: string; name: string }[]>`
         SELECT c.id, c.name FROM customer_account_links l
         JOIN customers c ON c.id = l.customer_id AND c.workshop_id = l.workshop_id
-        WHERE l.workshop_id = ${workshop}::uuid AND l.user_id = ${user}::uuid ORDER BY c.name, c.id`,
+        WHERE l.workshop_id = ${workshop}::uuid AND l.user_id = ${user}::uuid AND l.suspended_at IS NULL ORDER BY c.name, c.id`,
       this.db.$queryRaw<{ id: string; name: string }[]>`
         SELECT u.id, u.display_name AS name FROM workshop_memberships m JOIN app_users u ON u.id = m.user_id
         WHERE m.workshop_id = ${workshop}::uuid ORDER BY u.display_name, u.id`,
@@ -97,7 +97,7 @@ export class AppointmentsService {
     if (!parsed.success) return fail(400, 'Invalid appointment date range');
     const access = actor === AppointmentActor.Workshop
       ? await this.db.$queryRaw<unknown[]>`SELECT 1 FROM workshop_memberships WHERE workshop_id = ${workshop}::uuid AND user_id = ${user}::uuid AND role IN ('owner', 'manager')`
-      : await this.db.$queryRaw<unknown[]>`SELECT 1 FROM customer_account_links WHERE workshop_id = ${workshop}::uuid AND user_id = ${user}::uuid`;
+      : await this.db.$queryRaw<unknown[]>`SELECT 1 FROM customer_account_links WHERE workshop_id = ${workshop}::uuid AND user_id = ${user}::uuid AND suspended_at IS NULL`;
     if (!access.length) return fail(404, 'Appointment access denied');
     const options = pageOptions(page, pageSize);
     const [result] = await this.db.$queryRaw<PageRow<{ appointment: Record<string, unknown> }>[]>`
@@ -122,7 +122,7 @@ export class AppointmentsService {
           AND ((${actor}::text = 'workshop' AND EXISTS (SELECT 1 FROM workshop_memberships
             WHERE workshop_id = ${workshop}::uuid AND user_id = ${user}::uuid AND role IN ('owner', 'manager')))
           OR (${actor}::text = 'customer' AND EXISTS (SELECT 1 FROM customer_account_links
-            WHERE workshop_id = ${workshop}::uuid AND user_id = ${user}::uuid AND customer_id = a.customer_id)))
+            WHERE workshop_id = ${workshop}::uuid AND user_id = ${user}::uuid AND customer_id = a.customer_id AND suspended_at IS NULL)))
           AND a.starts_at < (${parsed.data.to}::date::timestamp AT TIME ZONE 'America/Santo_Domingo')
           AND a.ends_at > (${parsed.data.from}::date::timestamp AT TIME ZONE 'America/Santo_Domingo')
       ), stats AS (

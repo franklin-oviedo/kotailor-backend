@@ -14,6 +14,9 @@ export async function maintainSessions(
     const url = env.DATABASE_URL?.trim();
     if (!url) throw new Error('Missing maintenance database configuration');
     db = factory(url);
+    await db.$queryRaw<{ expired: number }[]>`
+      SELECT expire_due_workshop_subscriptions() AS expired
+    `;
     for (let batch = 0; batch < maxBatches; batch++) {
       const rows = await db.$queryRaw<{ sessions: number; buckets: number }[]>`
         WITH expired_sessions AS MATERIALIZED (

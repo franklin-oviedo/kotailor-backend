@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { ConflictException, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { CalendarConnectionService } from '../src/calendar/calendar-connection.service.js';
 import { CalendarListService } from '../src/calendar/calendar-list.service.js';
@@ -9,6 +8,7 @@ import { GoogleCalendarList } from '../src/calendar/google-calendar-list.js';
 import { type GoogleCalendarOAuth } from '../src/calendar/google-calendar-oauth.js';
 import { readConfiguration } from '../src/config.js';
 import { Database } from '../src/database/database.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -39,7 +39,7 @@ databaseSuite('Calendar connection authorization', () => {
   };
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     const config = readConfiguration();
     database = new Database(config);
     cipher = new CalendarTokenCipher({
@@ -63,13 +63,7 @@ databaseSuite('Calendar connection authorization', () => {
   });
 
   afterAll(async () => {
-    if (!database) return;
-    try {
-      if (workshops.length) await database.pool.query('DELETE FROM workshops WHERE id = ANY($1::uuid[])', [workshops]);
-      await database.pool.query('DELETE FROM app_users WHERE google_subject = ANY($1::text[])', [subjects]);
-    } finally {
-      await database.onModuleDestroy();
-    }
+    if (database) await database.onModuleDestroy();
   });
 
   it('binds one-time authorization to the session and encrypts the refresh token', async () => {

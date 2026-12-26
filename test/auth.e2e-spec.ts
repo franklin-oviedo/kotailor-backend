@@ -30,6 +30,9 @@ describe('Google authentication HTTP flow', () => {
     memberships: vi.fn(),
     isPlatformAdministrator: vi.fn(),
     canCreateWorkshop: vi.fn(),
+    hasWorkshopAccess: vi.fn(),
+    hasCustomerAccess: vi.fn(),
+    isPortalSessionCurrent: vi.fn(),
   };
 
   beforeEach(async () => {
@@ -46,9 +49,12 @@ describe('Google authentication HTTP flow', () => {
     });
     identities.signIn.mockResolvedValue(user);
     identities.findUser.mockResolvedValue(user);
-    identities.memberships.mockResolvedValue([]);
+    identities.memberships.mockResolvedValue([{ id: 'workshop-id', name: 'Workshop', role: 'owner' }]);
     identities.isPlatformAdministrator.mockResolvedValue(false);
     identities.canCreateWorkshop.mockResolvedValue(false);
+    identities.hasWorkshopAccess.mockResolvedValue(true);
+    identities.hasCustomerAccess.mockResolvedValue(true);
+    identities.isPortalSessionCurrent.mockResolvedValue(true);
 
     const module = await Test.createTestingModule({
       controllers: [AuthController],
@@ -111,7 +117,10 @@ describe('Google authentication HTTP flow', () => {
       .expect(302)
       .expect('Location', `${config.frontendOrigin}/inicio`);
     expect(callback.headers['set-cookie']).not.toEqual(start.headers['set-cookie']);
-    await browser.get('/api/auth/me').expect(200).expect({ user, workshops: [], platformAdministrator: false, canCreateWorkshop: false });
+    await browser.get('/api/auth/me').expect(200).expect({
+      user, workshops: [{ id: 'workshop-id', name: 'Workshop', role: 'owner' }],
+      platformAdministrator: false, canCreateWorkshop: false,
+    });
     await browser.get('/api/auth/google/callback?state=test-state&code=test-code')
       .expect(302)
       .expect('Location', `${config.frontendOrigin}/?authError=invalid_flow`);
@@ -128,6 +137,33 @@ describe('Google authentication HTTP flow', () => {
       .expect('Location', `${config.frontendOrigin}/?authError=google_unavailable`);
     await browser.get('/api/auth/me').expect(401);
     expect(identities.signIn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['/api/auth/google', `${config.frontendOrigin}/?authError=no_workshop`],
+    ['/api/auth/google/client', `${config.frontendOrigin}/portal?authError=no_workshop`],
+  ])('does not create a session without a workshop for %s', async (start, redirect) => {
+    identities.memberships.mockResolvedValue([]);
+    identities.hasWorkshopAccess.mockResolvedValue(false);
+    identities.hasCustomerAccess.mockResolvedValue(false);
+    const browser = request.agent(app.getHttpServer());
+    await browser.get(start).expect(302);
+    await browser.get('/api/auth/google/callback?state=test-state&code=test-code')
+      .expect(302).expect('Location', redirect);
+    await browser.get('/api/auth/me').expect(401);
+  });
+
+  it('invalidates an existing session when the user loses all workshop memberships', async () => {
+    const browser = request.agent(app.getHttpServer());
+    await browser.get('/api/auth/google').expect(302);
+    await browser.get('/api/auth/google/callback?state=test-state&code=test-code').expect(302);
+    identities.memberships.mockResolvedValue([]);
+    identities.hasWorkshopAccess.mockResolvedValue(false);
+    await browser.get('/api/auth/me').expect(401).expect(({ body }) => {
+      expect(body.message).toBe('no_workshop');
+    });
+    identities.memberships.mockResolvedValue([{ id: 'workshop-id', name: 'Workshop', role: 'owner' }]);
+    await browser.get('/api/auth/me').expect(401);
   });
 
   it('returns client portal sign-ins and errors to the client portal', async () => {

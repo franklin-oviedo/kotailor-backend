@@ -13,6 +13,11 @@ const valid: NodeJS.ProcessEnv = {
 };
 
 describe('readConfiguration', () => {
+  it('accepts an explicit bind host while preserving the default', () => {
+    expect(readConfiguration(valid).bindHost).toBeUndefined();
+    expect(readConfiguration({ ...valid, API_BIND_HOST: ' localhost ' }).bindHost).toBe('localhost');
+  });
+
   it('rejects missing secrets instead of using placeholders', () => {
     expect(() => readConfiguration({ ...valid, GOOGLE_CLIENT_SECRET: '' })).toThrow(
       'GOOGLE_CLIENT_SECRET',

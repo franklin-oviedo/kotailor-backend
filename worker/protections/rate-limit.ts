@@ -18,8 +18,14 @@ const sensitiveRoutes = new Set([
   'GET /api/auth/google/client',
   'POST /api/admin/invitations',
   'POST /api/workshops/:workshopId/administrator-invitations',
+  'POST /api/workshops/:workshopId/staff-invitations',
+  'POST /api/workshops/:workshopId/employees/:employeeId/remove',
   'POST /api/workshops/:workshopId/customer-invitations',
+  'POST /api/workshops/:workshopId/customers/:customerId/customer-invitations/revoke',
+  'POST /api/workshops/:workshopId/customers/:customerId/portal-access/:action',
+  'POST /api/workshops/:workshopId/customers/:customerId/email-change',
   'POST /api/invitations/stage',
+  'POST /api/public/requests',
 ]);
 const methods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 

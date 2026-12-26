@@ -26,6 +26,8 @@ class MemoryStore implements AuthStore {
   memberships = vi.fn(async () => [{ id: 'workshop-id', name: 'Workshop', role: 'owner' }]);
   isPlatformAdministrator = vi.fn(async () => true);
   canCreateWorkshop = vi.fn(async () => true);
+  hasWorkshopAccess = vi.fn(async (_id: string, _pendingInvitation: string | undefined) => true);
+  hasCustomerAccess = vi.fn(async (_id: string, _pendingInvitation: string | undefined) => true);
   close = vi.fn(async () => {});
 
   async getSession(sid: string) {
@@ -153,6 +155,40 @@ describe('Worker Google authentication', () => {
     expect(success.headers.get('location')).toBe(`${env.FRONTEND_ORIGIN}/portal/inicio`);
   });
 
+  it.each([
+    ['/api/auth/google', `${env.FRONTEND_ORIGIN}/?authError=no_workshop`],
+    ['/api/auth/google/client', `${env.FRONTEND_ORIGIN}/portal?authError=no_workshop`],
+  ])('does not create a session without a workshop for %s', async (path, redirect) => {
+    const { request, store } = harness();
+    store.memberships.mockResolvedValue([]);
+    store.hasWorkshopAccess.mockResolvedValue(false);
+    store.hasCustomerAccess.mockResolvedValue(false);
+    const start = await request(path);
+    const startCookie = cookie(start);
+    const state = store.sessions.get(sid(startCookie))!.data.oauth!.state;
+    const response = await request(`/api/auth/google/callback?state=${state}&code=x`,
+      { headers: { Cookie: startCookie } });
+    expect(response.headers.get('location')).toBe(redirect);
+    expect(store.sessions.size).toBe(0);
+    expect((await request('/api/auth/me', { headers: { Cookie: startCookie } })).status).toBe(401);
+  });
+
+  it('invalidates an existing session after the last membership is removed', async () => {
+    const { request, store } = harness();
+    const start = await request('/api/auth/google');
+    const startCookie = cookie(start);
+    const state = store.sessions.get(sid(startCookie))!.data.oauth!.state;
+    const callback = await request(`/api/auth/google/callback?state=${state}&code=x`,
+      { headers: { Cookie: startCookie } });
+    const sessionCookie = cookie(callback);
+    store.memberships.mockResolvedValue([]);
+    store.hasWorkshopAccess.mockResolvedValue(false);
+    const me = await request('/api/auth/me', { headers: { Cookie: sessionCookie } });
+    expect(me.status).toBe(401);
+    expect(await me.json()).toMatchObject({ message: 'no_workshop' });
+    expect(store.sessions.size).toBe(0);
+  });
+
   it('rejects modified cookies, expired sessions and duplicate state parameters', async () => {
     const { request, store } = harness();
     const start = await request('/api/auth/google');
@@ -173,18 +209,29 @@ describe('Worker Google authentication', () => {
 
   it('preserves a staged invitation across both session rotations', async () => {
     const { request, store } = harness();
+    const invitationHash = 'synthetic-invitation-hash';
+    store.memberships.mockResolvedValue([]);
+    store.isPlatformAdministrator.mockResolvedValue(false);
+    store.canCreateWorkshop.mockResolvedValue(false);
+    store.hasWorkshopAccess.mockImplementation(async (_id, pendingInvitation) => pendingInvitation === invitationHash);
     const oldSid = 'synthetic-old-session';
     const oldCookie = `kotailor.sid=${encodeURIComponent(signSessionId(oldSid, env.SESSION_SECRET!))}`;
-    store.sessions.set(oldSid, { data: { pendingInvitation: 'synthetic-invitation-hash' }, expiresAt: Date.now() + 60_000 });
+    store.sessions.set(oldSid, { data: { pendingInvitation: invitationHash }, expiresAt: Date.now() + 60_000 });
     const start = await request('/api/auth/google', { headers: { Cookie: oldCookie } });
     const oauthCookie = cookie(start);
     expect(store.sessions.has(oldSid)).toBe(false);
     const oauth = store.sessions.get(sid(oauthCookie))!.data;
-    expect(oauth.pendingInvitation).toBe('synthetic-invitation-hash');
+    expect(oauth.pendingInvitation).toBe(invitationHash);
     const callback = await request(`/api/auth/google/callback?state=${oauth.oauth!.state}&code=x`,
       { headers: { Cookie: oauthCookie } });
     expect(callback.headers.get('location')).toBe(`${env.FRONTEND_ORIGIN}/invitacion`);
-    expect(store.sessions.get(sid(cookie(callback)))!.data.pendingInvitation).toBe('synthetic-invitation-hash');
+    const sessionCookie = cookie(callback);
+    expect(store.sessions.get(sid(sessionCookie))!.data.pendingInvitation).toBe(invitationHash);
+    const me = await request('/api/auth/me', { headers: { Cookie: sessionCookie } });
+    expect(me.status).toBe(200);
+    expect(await me.json()).toMatchObject({
+      user, workshops: [], platformAdministrator: false, canCreateWorkshop: false,
+    });
   });
 
   it('fails closed if the session is destroyed while Google verification is pending', async () => {

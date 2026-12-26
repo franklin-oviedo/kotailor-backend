@@ -7,6 +7,7 @@ export enum RuntimeEnvironment {
 export interface Configuration {
   production: boolean;
   port: number;
+  bindHost?: string;
   frontendOrigin: string;
   apiOrigin: string;
   googleRedirectUri: string;
@@ -95,6 +96,7 @@ export function readConfiguration(
   return {
     production,
     port,
+    bindHost: env.API_BIND_HOST?.trim() || undefined,
     frontendOrigin: frontend.origin,
     apiOrigin: api.origin,
     googleRedirectUri: redirect.href,

@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
@@ -8,6 +7,8 @@ import { GoogleIdentityProvider } from '../src/auth/google-identity.js';
 import { CONFIGURATION, readConfiguration, type Configuration } from '../src/config.js';
 import { Database } from '../src/database/database.js';
 import { configureHttp } from '../src/http.js';
+import { createSessionFixture } from './session-fixture.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -22,7 +23,7 @@ databaseSuite('Customer invitations', () => {
   const flow = { state: 'test-state', nonce: 'test-nonce', verifier: 'test-verifier', expiresAt: Date.now() + 600000 };
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     config = readConfiguration();
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(GoogleIdentityProvider)
@@ -37,17 +38,12 @@ databaseSuite('Customer invitations', () => {
     configureHttp(app, module.get<Configuration>(CONFIGURATION));
     database = app.get(Database);
     await app.init();
+    await createSessionFixture(database, subjects.map((subject, index) => ({
+      subject, email: index === 1 ? email : `${subject}@example.invalid`, name: ['issuer', 'recipient', 'other'][index],
+    })).filter((_, index) => index !== 1));
   });
 
   afterAll(async () => {
-    if (database) {
-      if (workshops.length) await database.pool.query('DELETE FROM workshops WHERE id = ANY($1::uuid[])', [workshops]);
-      await database.pool.query(
-        `DELETE FROM sessions WHERE sess->>'userId' IN
-         (SELECT id::text FROM app_users WHERE google_subject = ANY($1::text[]))`, [subjects],
-      );
-      await database.pool.query('DELETE FROM app_users WHERE google_subject = ANY($1::text[])', [subjects]);
-    }
     if (app) await app.close();
   });
 
@@ -75,9 +71,10 @@ databaseSuite('Customer invitations', () => {
     );
     const [matching, wrongEmail, wrongWorkshop] = customers.rows.map((row: { id: string }) => row.id);
     const inviteUrl = (id: string) => `/api/workshops/${id}/customer-invitations`;
-    await issuer.post(inviteUrl(foreign)).set('Origin', config.frontendOrigin).send({ email }).expect(403);
-    await issuer.post(inviteUrl(first)).set('Origin', 'https://other.invalid').send({ email }).expect(403);
-    const issued = await issuer.post(inviteUrl(first)).set('Origin', config.frontendOrigin).send({ email }).expect(201);
+    await issuer.post(inviteUrl(foreign)).set('Origin', config.frontendOrigin).send({ customerId: matching }).expect(403);
+    await issuer.post(inviteUrl(first)).set('Origin', config.frontendOrigin).send({ customerId: wrongWorkshop }).expect(403);
+    await issuer.post(inviteUrl(first)).set('Origin', 'https://other.invalid').send({ customerId: matching }).expect(403);
+    const issued = await issuer.post(inviteUrl(first)).set('Origin', config.frontendOrigin).send({ customerId: matching }).expect(201);
     const token = new URL(issued.body.link).hash.slice(1);
     const stored = await database.pool.query('SELECT token_hash, expires_at - created_at AS lifetime FROM customer_invitations WHERE workshop_id = $1', [first]);
     expect(stored.rows[0].token_hash).not.toBe(token);
@@ -95,27 +92,23 @@ databaseSuite('Customer invitations', () => {
     await recipient.get('/api/auth/google/callback?state=test-state&code=recipient')
       .expect(302).expect('Location', `${config.frontendOrigin}/invitacion`);
     const pending = await recipient.get('/api/invitations/pending').expect(200);
-    expect(pending.body.candidates).toEqual([{ id: matching, name: 'Matching' }]);
+    expect(pending.body).toMatchObject({ kind: 'customer', alreadyLinked: false });
     for (const customerId of [wrongEmail, wrongWorkshop]) {
       await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin)
-        .send({ choice: 'existing', customerId }).expect(403);
+        .send({ choice: 'existing', customerId }).expect(400);
     }
     const accepted = await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin)
-      .send({ choice: 'existing', customerId: matching }).expect(201);
+      .send({}).expect(201);
     expect(accepted.body).toMatchObject({ kind: 'customer', workshopId: first, customerId: matching });
-    await recipient.post('/api/invitations/stage').set('Origin', config.frontendOrigin).send({ token }).expect(201);
-    await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin).send({}).expect(201);
-    const duplicate = await issuer.post(inviteUrl(first)).set('Origin', config.frontendOrigin).send({ email }).expect(201);
-    await recipient.post('/api/invitations/stage').set('Origin', config.frontendOrigin)
-      .send({ token: new URL(duplicate.body.link).hash.slice(1) }).expect(201);
-    await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin)
-      .send({ choice: 'new', name: 'Duplicate', phone: '8095550100' }).expect(409);
-    const another = await issuer.post(inviteUrl(second)).set('Origin', config.frontendOrigin).send({ email }).expect(201);
+    await recipient.post('/api/invitations/stage').set('Origin', config.frontendOrigin).send({ token }).expect(400);
+    await issuer.post(inviteUrl(first)).set('Origin', config.frontendOrigin).send({ customerId: matching }).expect(409);
+    const another = await issuer.post(inviteUrl(second)).set('Origin', config.frontendOrigin).send({ customerId: wrongWorkshop }).expect(201);
     await recipient.post('/api/invitations/stage').set('Origin', config.frontendOrigin)
       .send({ token: new URL(another.body.link).hash.slice(1) }).expect(201);
     await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin)
-      .send({ choice: 'new', name: 'Customer new', phone: '8095550100' }).expect(201);
+      .send({}).expect(201);
     const recipientUser = (await recipient.get('/api/auth/me').expect(200)).body.user;
+    expect((await database.pool.query('SELECT 1 FROM workshop_memberships WHERE user_id = $1', [recipientUser.id])).rowCount).toBe(0);
     const links = await database.pool.query('SELECT workshop_id FROM customer_account_links WHERE user_id = $1', [recipientUser.id]);
     expect(links.rowCount).toBe(2);
     await request(app.getHttpServer()).get('/api/client/workshops').expect(401);
@@ -224,17 +217,19 @@ databaseSuite('Customer invitations', () => {
       { id: second, name: 'Customer invite B' },
     ]);
     await database.pool.query('DELETE FROM customer_account_links WHERE user_id = $1 AND workshop_id = $2', [recipientUser.id, second]);
-    await recipient.get('/api/client/workshops').expect(403);
-    await recipient.post('/api/invitations/stage').set('Origin', config.frontendOrigin).send({ token }).expect(201);
-    await recipient.get('/api/invitations/pending').expect(403);
-    await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin).send({}).expect(403);
-    const revoked = await issuer.post(inviteUrl(second)).set('Origin', config.frontendOrigin).send({ email }).expect(201);
+    await recipient.get('/api/client/workshops').expect(401);
+    await recipient.post('/api/invitations/stage').set('Origin', config.frontendOrigin).send({ token }).expect(400);
+    await recipient.get('/api/invitations/pending').expect(401);
+    await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin).send({}).expect(401);
+    const revoked = await issuer.post(inviteUrl(second)).set('Origin', config.frontendOrigin).send({ customerId: wrongWorkshop }).expect(201);
     await recipient.post('/api/invitations/stage').set('Origin', config.frontendOrigin)
       .send({ token: new URL(revoked.body.link).hash.slice(1) }).expect(201);
+    await recipient.get('/api/auth/google/client').expect(302);
+    await recipient.get('/api/auth/google/callback?state=test-state&code=recipient').expect(302);
     await database.pool.query("UPDATE workshop_memberships SET role = 'staff' WHERE workshop_id = $1 AND user_id = $2", [second, issuerUser.id]);
-    await recipient.get('/api/invitations/pending').expect(403);
+    await recipient.get('/api/invitations/pending').expect(401);
     await recipient.post('/api/invitations/accept').set('Origin', config.frontendOrigin)
-      .send({ choice: 'new', name: 'Customer', phone: '8095550100' }).expect(403);
+      .send({}).expect(401);
     await database.pool.query("UPDATE customer_invitations SET expires_at = now() - interval '1 second' WHERE workshop_id = $1", [second]);
     await recipient.post('/api/invitations/stage').set('Origin', config.frontendOrigin)
       .send({ token: new URL(revoked.body.link).hash.slice(1) }).expect(400);
@@ -252,20 +247,25 @@ databaseSuite('Customer invitations', () => {
       "INSERT INTO workshop_memberships (workshop_id, user_id, role) VALUES ($1, $2, 'manager')",
       [workshopId, issuerUser.id],
     );
+    const customer = await database.pool.query(
+      `INSERT INTO customers (workshop_id, name, phone, email, kind)
+       VALUES ($1, 'Concurrent customer', '8095550100', $2, 'person') RETURNING id`, [workshopId, email],
+    );
+    const customerId = customer.rows[0].id as string;
     const url = `/api/workshops/${workshopId}/customer-invitations`;
-    const first = await issuer.post(url).set('Origin', config.frontendOrigin).send({ email }).expect(201);
-    const second = await issuer.post(url).set('Origin', config.frontendOrigin).send({ email }).expect(201);
+    const first = await issuer.post(url).set('Origin', config.frontendOrigin).send({ customerId }).expect(201);
+    const second = await issuer.post(url).set('Origin', config.frontendOrigin).send({ customerId }).expect(201);
     const recipients = [request.agent(app.getHttpServer()), request.agent(app.getHttpServer())];
     for (const [index, browser] of recipients.entries()) {
       const link = index === 0 ? first.body.link : second.body.link;
       await browser.post('/api/invitations/stage').set('Origin', config.frontendOrigin)
         .send({ token: new URL(link).hash.slice(1) }).expect(201);
-      await browser.get('/api/auth/google').expect(302);
+      await browser.get('/api/auth/google/client').expect(302);
       await browser.get('/api/auth/google/callback?state=test-state&code=recipient').expect(302);
     }
     const responses = await Promise.all(recipients.map((browser) =>
       browser.post('/api/invitations/accept').set('Origin', config.frontendOrigin)
-        .send({ choice: 'new', name: 'Concurrent customer', phone: '8095550100' })));
+        .send({})));
     expect(responses.map((response) => response.status).sort((a, b) => a - b)).toEqual([201, 409]);
     const links = await database.pool.query('SELECT 1 FROM customer_account_links WHERE workshop_id = $1', [workshopId]);
     const customers = await database.pool.query('SELECT 1 FROM customers WHERE workshop_id = $1', [workshopId]);

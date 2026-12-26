@@ -1,13 +1,14 @@
 import {
   BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Header, Inject,
-  NotFoundException, Param, ParseUUIDPipe, Post, Query, Req, UseGuards,
+  NotFoundException, Param, ParseUUIDPipe, Post, Put, Query, Req, UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { CONFIGURATION, type Configuration } from '../config.js';
 import { Database } from '../database/database.js';
+import { changedCustomerProfileFields } from './customer-profile-audit.js';
 import { queryPage } from '../database/pagination.js';
 import { SessionGuard } from '../auth/session.guard.js';
-import { customerSchema } from './customer.schema.js';
+import { customerEditSchema, customerSchema } from './customer.schema.js';
 import { measurementCatalog, measurementSchema, MeasurementGarment } from './measurement.schema.js';
 
 @Controller('workshops/:workshopId/customers')
@@ -83,13 +84,71 @@ export class CustomersController {
     const result = await this.database.pool.query(
       `SELECT c.id, c.name, c.phone, c.email, c.kind, c.address, c.document_kind AS "documentKind",
               c.document_number AS "documentNumber", c.contact_authorized AS "contactAuthorized",
-              c.created_at AS "createdAt"
+              c.created_at AS "createdAt", c.profile_revision AS revision
        FROM customers c JOIN workshop_memberships m ON m.workshop_id = c.workshop_id
        WHERE c.workshop_id = $1 AND c.id = $2 AND m.user_id = $3`,
       [workshopId, customerId, request.session.userId],
     );
     if (!result.rowCount) throw new NotFoundException('Customer not found');
     return { ...result.rows[0], measurementCatalog };
+  }
+
+  @Put(':customerId')
+  @Header('Cache-Control', 'no-store')
+  async update(
+    @Req() request: Request,
+    @Param('workshopId', ParseUUIDPipe) workshopId: string,
+    @Param('customerId', ParseUUIDPipe) customerId: string,
+    @Body() body: unknown,
+  ) {
+    if (request.get('origin') !== this.config.frontendOrigin) throw new ForbiddenException('Invalid request origin');
+    const parsed = customerEditSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException('Invalid customer data');
+    const client = await this.database.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const membership = await client.query(
+        `SELECT 1 FROM workshop_memberships WHERE workshop_id = $1 AND user_id = $2
+         AND role IN ('owner', 'manager') FOR SHARE`, [workshopId, request.session.userId],
+      );
+      if (!membership.rowCount) throw new ForbiddenException('Workshop manager required');
+      const customer = await client.query<{
+        revision: number; name: string; phone: string; address: string | null;
+        kind: typeof parsed.data.kind; documentKind: typeof parsed.data.documentKind;
+        documentNumber: string | null; contactAuthorized: boolean;
+      }>(
+        `SELECT profile_revision AS revision, name, phone, address, kind, document_kind AS "documentKind",
+           document_number AS "documentNumber", contact_authorized AS "contactAuthorized"
+         FROM customers WHERE workshop_id = $1 AND id = $2 FOR UPDATE`,
+        [workshopId, customerId],
+      );
+      if (!customer.rowCount) throw new NotFoundException('Customer not found');
+      if (customer.rows[0].revision !== parsed.data.revision) throw new ConflictException('Customer changed');
+      const item = parsed.data;
+      const changedFields = changedCustomerProfileFields(customer.rows[0], { ...item, address: item.address ?? null });
+      const result = await client.query(
+        `UPDATE customers SET name = $3, phone = $4, address = $5, kind = $6,
+         document_kind = $7, document_number = $8, contact_authorized = $9, profile_revision = profile_revision + 1
+         WHERE workshop_id = $1 AND id = $2
+         RETURNING id, name, phone, email, kind, address, document_kind AS "documentKind",
+           document_number AS "documentNumber", contact_authorized AS "contactAuthorized",
+           created_at AS "createdAt", profile_revision AS revision`,
+        [workshopId, customerId, item.name, item.phone, item.address ?? null, item.kind,
+          item.documentKind, item.documentNumber, item.contactAuthorized],
+      );
+      await client.query(
+        `INSERT INTO workshop_audit_events (workshop_id, actor_id, action, entity_id, changed_fields)
+         VALUES ($1, $2, 'customer.profile_updated', $3, $4::text[])`,
+        [workshopId, request.session.userId, customerId, changedFields],
+      );
+      await client.query('COMMIT');
+      return result.rows[0];
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   @Get(':customerId/measurements')

@@ -30,6 +30,19 @@ describe('Worker health and CORS', () => {
     expect(probe).not.toHaveBeenCalled();
   });
 
+  it('rejects oversized JSON on routes without a local body limit before opening a database', async () => {
+    const database = vi.fn(() => { throw new Error('must not connect'); });
+    const app = createApp(undefined, undefined, undefined, undefined, database);
+    const response = await app.request('/api/workshops/00000000-0000-0000-0000-000000000000/appointments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: 'x'.repeat(180 * 1024 + 1),
+    }, {});
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({ statusCode: 413, message: 'request entity too large' });
+    expect(database).not.toHaveBeenCalled();
+  });
+
   it('does not expose errors or connection details when the database fails', async () => {
     const app = createApp(vi.fn().mockRejectedValue(new Error('synthetic-sensitive-error')));
     const response = await app.request('/health', {}, { DATABASE_URL: 'synthetic-db-url' });

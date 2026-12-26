@@ -1,9 +1,21 @@
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Test } from '@nestjs/testing';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import type { NextFunction, Request, Response } from 'express';
+import session from 'express-session';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { AuthDestination } from '../../src/auth/auth.types.js';
+import { IdentityRepository } from '../../src/auth/identity.repository.js';
+import { CONFIGURATION } from '../../src/config.js';
+import { CustomersController } from '../../src/customers/customers.controller.js';
+import { CustomerEmailChangeError, CustomerEmailChangeService } from '../../src/customers/customer-email-change.service.js';
+import { CustomerEmailChangeController } from '../../src/customers/customer-email-change.controller.js';
+import { Database } from '../../src/database/database.js';
 import type { WorkerBindings } from '../index.js';
 import { createTestApp as createApp } from '../testing/app.js';
 import { newSessionId, signSessionId } from '../auth/cookie.js';
@@ -44,6 +56,7 @@ databaseSuite('Worker catalog and internal customers with isolated PostgreSQL', 
   let container: string;
   let pool: pg.Pool;
   let app: ReturnType<typeof createApp>;
+  let nest: NestExpressApplication;
   let workshop: string;
   let otherWorkshop: string;
   let member: string;
@@ -59,19 +72,32 @@ databaseSuite('Worker catalog and internal customers with isolated PostgreSQL', 
     kind: 'person', documentKind: null, documentNumber: null, contactAuthorized: true };
 
   beforeAll(async () => {
-    container = execFileSync('docker', ['run', '--pull=never', '--rm', '-d', '--name',
-      `kotailor-internal-test-${randomBytes(8).toString('hex')}`, '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
-      '-p', '127.0.0.1::5432', 'postgres:17-alpine'], { encoding: 'utf8' }).trim();
-    const port = Number(execFileSync('docker', ['port', container, '5432/tcp'], { encoding: 'utf8' }).trim().split(':').pop());
-    pool = new pg.Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', max: 12 });
+    const existingDatabase = process.env.KOTAILOR_TEST_DATABASE;
+    if (existingDatabase) {
+      if (!/^kotailor_invitation_test_[a-f0-9]{32}$/.test(existingDatabase)) throw new Error('An isolated test database is required');
+      pool = new pg.Pool({ database: existingDatabase, max: 12 });
+      const existing = await pool.query(`SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') LIMIT 1`);
+      if (existing.rowCount) throw new Error('The test database must be empty');
+    } else {
+      container = execFileSync('docker', ['run', '--pull=never', '--rm', '-d', '--name',
+        `kotailor-internal-test-${randomBytes(8).toString('hex')}`, '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
+        '-p', '127.0.0.1::5432', 'postgres:17-alpine'], { encoding: 'utf8' }).trim();
+      const port = Number(execFileSync('docker', ['port', container, '5432/tcp'], { encoding: 'utf8' }).trim().split(':').pop());
+      pool = new pg.Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', max: 12 });
+    }
     let ready = false;
     for (let i = 0; i < 30; i++) {
       try { await pool.query('SELECT 1'); ready = true; break; } catch { await delay(500); }
     }
     if (!ready) throw new Error('Isolated PostgreSQL did not start');
     for (const migration of ['001_identity.sql', '002_clients.sql', '003_measurements.sql', '004_measurement_garments.sql',
-      '005_garment_catalog.sql', '006_catalog_revision.sql', '010_customer_invitations.sql',
-      '011_client_measurement_drafts.sql', '012_measurement_submissions.sql', '032_customer_address.sql', '034_catalog_laundry.sql']) {
+      '005_garment_catalog.sql', '006_catalog_revision.sql', '009_administrator_invitations.sql', '010_customer_invitations.sql',
+      '011_client_measurement_drafts.sql', '012_measurement_submissions.sql', '032_customer_address.sql', '034_catalog_laundry.sql',
+      '039_workshop_administrator_limits.sql',
+      '040_customer_invitation_targets.sql', '041_customer_invitation_revocation.sql', '042_customer_portal_suspension.sql', '043_customer_profile_revision.sql',
+      '044_customer_email_changes.sql', '047_invitation_delivery_and_revocation.sql', '048_workshop_audit_events.sql',
+      '050_subscription_plan_catalog.sql', '055_saas_subscription_engine.sql']) {
       await pool.query(await readFile(`migrations/${migration}`, 'utf8'));
     }
     member = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('member','member@example.invalid','Synthetic Staff') RETURNING id")).rows[0].id;
@@ -81,8 +107,24 @@ databaseSuite('Worker catalog and internal customers with isolated PostgreSQL', 
     await pool.query("INSERT INTO workshop_memberships (workshop_id,user_id,role) VALUES ($1,$2,'staff'),($3,$4,'owner')",
       [workshop, member, otherWorkshop, outsider]);
     app = createApp(undefined, undefined, () => new PgDatabase(pool), () => new PgDatabase(pool));
+    const module = await Test.createTestingModule({
+      controllers: [CustomersController, CustomerEmailChangeController],
+      providers: [{ provide: Database, useValue: { pool } },
+        { provide: CONFIGURATION, useValue: { frontendOrigin: env.FRONTEND_ORIGIN } }, IdentityRepository],
+    }).compile();
+    nest = module.createNestApplication<NestExpressApplication>();
+    nest.setGlobalPrefix('api');
+    nest.use(session({ secret: 'synthetic-only-session-secret-over-32-characters', resave: false, saveUninitialized: false }));
+    nest.use((req: Request, _res: Response, next: NextFunction) => {
+      req.session.userId = req.get('x-synthetic-user');
+      req.session.authenticatedUntil = Date.now() + SESSION_DURATION_MS;
+      req.session.authDestination = AuthDestination.Workshop;
+      next();
+    });
+    await nest.init();
   }, 30_000);
   afterAll(async () => {
+    if (nest) await nest.close();
     if (pool) await pool.end();
     if (container) execFileSync('docker', ['stop', container], { stdio: 'ignore' });
   }, 30_000);
@@ -149,6 +191,196 @@ databaseSuite('Worker catalog and internal customers with isolated PostgreSQL', 
     expect(await (await staff('GET', `${customers()}/${customer}`)).json()).toMatchObject({ id: customer, measurementCatalog: expect.any(Array) });
     const other = await browser(outsider);
     expect((await other('GET', `/api/workshops/${otherWorkshop}/customers/${customer}`)).status).toBe(404);
+  });
+
+  it('limits profile edits to managers, rejects email changes and prevents concurrent overwrites', async () => {
+    const staff = await browser(member);
+    const other = await browser(outsider);
+    const owner = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('owner','owner@example.invalid','Owner') RETURNING id")).rows[0].id;
+    await pool.query("INSERT INTO workshop_memberships (workshop_id,user_id,role) VALUES ($1,$2,'owner')", [workshop, owner]);
+    const manager = await browser(owner);
+    const { email: _email, ...editable } = customerData;
+    const edit = { ...editable, name: 'Updated synthetic', revision: 1 };
+    const path = `${customers()}/${customer}`;
+    expect((await staff('PUT', path, edit)).status).toBe(403);
+    expect((await manager('PUT', path, { ...edit, email: 'new@example.invalid' })).status).toBe(400);
+    expect((await manager('PUT', path, edit, 'https://attacker.invalid')).status).toBe(403);
+    expect((await other('PUT', `/api/workshops/${otherWorkshop}/customers/${customer}`, edit)).status).toBe(404);
+    const attempts = await Promise.all([manager('PUT', path, edit), manager('PUT', path, edit)]);
+    expect(attempts.map((response) => response.status).sort()).toEqual([200, 409]);
+    expect(await (await manager('GET', path)).json()).toMatchObject({ name: edit.name, revision: 2, email: null });
+    const audit = await pool.query(`SELECT workshop_id, actor_id, action, entity_id, changed_fields
+      FROM workshop_audit_events WHERE entity_id=$1`, [customer]);
+    expect(audit.rows).toEqual([{ workshop_id: workshop, actor_id: owner, action: 'customer.profile_updated',
+      entity_id: customer, changed_fields: ['name'] }]);
+    await expect(pool.query('DELETE FROM workshop_audit_events WHERE entity_id=$1', [customer])).rejects.toThrow();
+  });
+
+  it('applies the same profile restrictions and conflict handling in Nest', async () => {
+    const owner = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('nest-owner','nest-owner@example.invalid','Owner') RETURNING id")).rows[0].id;
+    await pool.query("INSERT INTO workshop_memberships (workshop_id,user_id,role) VALUES ($1,$2,'manager')", [workshop, owner]);
+    const path = `${customers()}/${customer}`;
+    const { email: _email, ...editable } = customerData;
+    const edit = { ...editable, name: 'Nest updated', revision: 2 };
+    const put = (user: string, data: object, requestOrigin = env.FRONTEND_ORIGIN!) =>
+      request(nest.getHttpServer()).put(path).set('x-synthetic-user', user).set('Origin', requestOrigin).send(data);
+    await put(member, edit).expect(403);
+    await put(owner, { ...edit, email: 'new@example.invalid' }).expect(400);
+    await put(owner, edit, 'https://attacker.invalid').expect(403);
+    await put(outsider, edit).expect(403);
+    const responses = await Promise.all([put(owner, edit), put(owner, edit)]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+    const audit = await pool.query(`SELECT actor_id, changed_fields FROM workshop_audit_events
+      WHERE workshop_id=$1 AND entity_id=$2 AND actor_id=$3`, [workshop, customer, owner]);
+    expect(audit.rows).toEqual([{ actor_id: owner, changed_fields: ['name'] }]);
+  });
+
+  it('rolls back a customer edit when the audit event cannot be saved', async () => {
+    const manager = (await pool.query(`INSERT INTO app_users (google_subject,email,display_name)
+      VALUES ('audit-failure-manager','audit-failure@example.invalid','Manager') RETURNING id`)).rows[0].id;
+    await pool.query("INSERT INTO workshop_memberships (workshop_id,user_id,role) VALUES ($1,$2,'manager')", [workshop, manager]);
+    const before = (await pool.query('SELECT name, profile_revision FROM customers WHERE workshop_id=$1 AND id=$2',
+      [workshop, customer])).rows[0];
+    await pool.query(`CREATE FUNCTION synthetic_reject_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic audit failure'; END; $$`);
+    await pool.query(`CREATE TRIGGER synthetic_reject_audit BEFORE INSERT ON workshop_audit_events
+      FOR EACH ROW EXECUTE FUNCTION synthetic_reject_audit()`);
+    try {
+      const { email: _email, ...editable } = customerData;
+      const response = await (await browser(manager))('PUT', `${customers()}/${customer}`, {
+        ...editable, name: 'Must not persist', revision: before.profile_revision,
+      });
+      expect(response.status).toBe(500);
+      expect((await pool.query('SELECT name, profile_revision FROM customers WHERE workshop_id=$1 AND id=$2',
+        [workshop, customer])).rows[0]).toEqual(before);
+    } finally {
+      await pool.query('DROP TRIGGER synthetic_reject_audit ON workshop_audit_events');
+      await pool.query('DROP FUNCTION synthetic_reject_audit()');
+    }
+  });
+
+  it('suspends a linked customer, revokes portal sessions and preserves manual suspension across retries', async () => {
+    const manager = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('email-manager','email-manager@example.invalid','Manager') RETURNING id")).rows[0].id;
+    const client = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('email-client','old@example.invalid','Client') RETURNING id")).rows[0].id;
+    await pool.query("INSERT INTO workshop_memberships (workshop_id,user_id,role) VALUES ($1,$2,'manager')", [workshop, manager]);
+    const row = (await pool.query(`INSERT INTO customers (workshop_id,name,phone,email,kind)
+      VALUES ($1,'Email client','8095550100','old@example.invalid','person') RETURNING id`, [workshop])).rows[0].id;
+    await pool.query(`INSERT INTO customer_account_links
+      (customer_id,workshop_id,user_id,suspended_at,suspended_by,suspension_reason)
+      VALUES ($1,$2,$3,now(),$4,'manual')`, [row, workshop, client, manager]);
+    await pool.query(`INSERT INTO customer_invitations
+      (token_hash,recipient_email,workshop_id,customer_id,created_by,expires_at)
+      VALUES ($1,'old@example.invalid',$2,$3,$4,now()+interval '1 day')`, ['a'.repeat(64), workshop, row, manager]);
+    await pool.query(`INSERT INTO sessions (sid,sess,expire) VALUES
+      ('email-portal',$1,now()+interval '1 day'),('email-workshop',$2,now()+interval '1 day')`,
+    [JSON.stringify({ userId: client, authDestination: 'client_portal' }),
+      JSON.stringify({ userId: client, authDestination: 'workshop' })]);
+    const service = new CustomerEmailChangeService(new PgDatabase(pool));
+    await expect(service.request(workshop, row, member, 'new@example.invalid')).rejects.toBeInstanceOf(CustomerEmailChangeError);
+    await expect(service.request(otherWorkshop, row, outsider, 'new@example.invalid')).rejects.toBeInstanceOf(CustomerEmailChangeError);
+    const first = await service.request(workshop, row, manager, 'new@example.invalid');
+    const hash = createHash('sha256').update(first.token).digest('hex');
+    const state = await pool.query(`SELECT e.token_hash,e.manual_suspended_at,e.manual_suspended_by,
+      c.email,l.suspension_reason,u.portal_sessions_revoked_at_ms
+      FROM customer_email_changes e JOIN customers c ON c.id=e.customer_id
+      JOIN customer_account_links l ON l.customer_id=e.customer_id JOIN app_users u ON u.id=l.user_id WHERE e.id=$1`, [first.id]);
+    expect(state.rows[0]).toMatchObject({ token_hash: hash, manual_suspended_by: manager,
+      email: 'old@example.invalid', suspension_reason: 'email_change' });
+    expect(state.rows[0].manual_suspended_at).not.toBeNull();
+    expect(Number(state.rows[0].portal_sessions_revoked_at_ms)).toBeGreaterThan(0);
+    expect((await pool.query("SELECT sid FROM sessions WHERE sid='email-portal'")).rowCount).toBe(0);
+    expect((await pool.query("SELECT sid FROM sessions WHERE sid='email-workshop'")).rowCount).toBe(1);
+    expect((await pool.query("SELECT revoked_at FROM customer_invitations WHERE token_hash=$1", ['a'.repeat(64)])).rows[0].revoked_at).not.toBeNull();
+    const second = await service.request(workshop, row, manager, 'other@example.invalid');
+    const changes = await pool.query('SELECT id,cancelled_at,manual_suspended_by FROM customer_email_changes WHERE customer_id=$1 ORDER BY created_at,id', [row]);
+    expect(changes.rows.find((change) => change.id === first.id).cancelled_at).not.toBeNull();
+    expect(changes.rows.find((change) => change.id === second.id).manual_suspended_by).toBe(manager);
+    await service.recordDelivery(second.id, 'verification', 'not_confirmed');
+    expect((await pool.query('SELECT verification_delivery FROM customer_email_changes WHERE id=$1', [second.id])).rows[0].verification_delivery).toBe('not_confirmed');
+    const newUser = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('email-new','other@example.invalid','New identity') RETURNING id")).rows[0].id;
+    await expect(service.complete(hash, newUser)).rejects.toBeInstanceOf(CustomerEmailChangeError);
+    const nextHash = createHash('sha256').update(second.token).digest('hex');
+    await expect(service.complete(nextHash, client)).rejects.toBeInstanceOf(CustomerEmailChangeError);
+    const attempts = await Promise.allSettled([service.complete(nextHash, newUser), service.complete(nextHash, newUser)]);
+    expect(attempts.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+    const updated = await pool.query(`SELECT c.email,l.user_id,l.suspension_reason,l.suspended_by
+      FROM customers c JOIN customer_account_links l ON l.customer_id=c.id WHERE c.id=$1`, [row]);
+    expect(updated.rows[0]).toMatchObject({ email: 'other@example.invalid', user_id: newUser,
+      suspension_reason: 'manual', suspended_by: manager });
+    const verified = await pool.query('SELECT verified_at,verified_by FROM customer_email_changes WHERE id=$1', [second.id]);
+    expect(verified.rows[0].verified_at).not.toBeNull();
+    expect(verified.rows[0].verified_by).toBe(newUser);
+    const expired = await service.request(workshop, row, manager, 'expired@example.invalid');
+    await pool.query("UPDATE customer_email_changes SET expires_at=now()-interval '1 second' WHERE id=$1", [expired.id]);
+    const expiredUser = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('email-expired','expired@example.invalid','Expired') RETURNING id")).rows[0].id;
+    await expect(service.complete(createHash('sha256').update(expired.token).digest('hex'), expiredUser))
+      .rejects.toBeInstanceOf(CustomerEmailChangeError);
+    expect((await pool.query('SELECT suspension_reason FROM customer_account_links WHERE customer_id=$1', [row])).rows[0].suspension_reason).toBe('email_change');
+  });
+
+  it('verifies an unlinked customer email without creating portal access', async () => {
+    const manager = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('unlinked-manager','unlinked-manager@example.invalid','Manager') RETURNING id")).rows[0].id;
+    const user = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('unlinked-user','verified@example.invalid','User') RETURNING id")).rows[0].id;
+    await pool.query("INSERT INTO workshop_memberships (workshop_id,user_id,role) VALUES ($1,$2,'manager')", [workshop, manager]);
+    const row = (await pool.query("INSERT INTO customers (workshop_id,name,phone,kind) VALUES ($1,'No link','8095550100','person') RETURNING id", [workshop])).rows[0].id;
+    const service = new CustomerEmailChangeService(new PgDatabase(pool));
+    const change = await service.request(workshop, row, manager, 'verified@example.invalid');
+    const result = await service.complete(createHash('sha256').update(change.token).digest('hex'), user);
+    expect(result).toMatchObject({ linked: false, suspended: false });
+    expect((await pool.query('SELECT email FROM customers WHERE id=$1', [row])).rows[0].email).toBe('verified@example.invalid');
+    expect((await pool.query('SELECT 1 FROM customer_account_links WHERE customer_id=$1', [row])).rowCount).toBe(0);
+  });
+
+  it('rejects a conflicting identity and an issuer who has lost authorization', async () => {
+    const manager = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('conflict-manager','conflict-manager@example.invalid','Manager') RETURNING id")).rows[0].id;
+    const oldUser = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('conflict-old','conflict-old@example.invalid','Old') RETURNING id")).rows[0].id;
+    const newUser = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('conflict-new','conflict-new@example.invalid','New') RETURNING id")).rows[0].id;
+    await pool.query("INSERT INTO workshop_memberships (workshop_id,user_id,role) VALUES ($1,$2,'manager')", [workshop, manager]);
+    const rows = await pool.query(`INSERT INTO customers (workshop_id,name,phone,email,kind) VALUES
+      ($1,'Original','8095550100','conflict-old@example.invalid','person'),
+      ($1,'Other','8095550101','conflict-new@example.invalid','person') RETURNING id`, [workshop]);
+    const [original, other] = rows.rows.map((row) => row.id);
+    await pool.query(`INSERT INTO customer_account_links (customer_id,workshop_id,user_id)
+      VALUES ($1,$3,$4),($2,$3,$5)`, [original, other, workshop, oldUser, newUser]);
+    const service = new CustomerEmailChangeService(new PgDatabase(pool));
+    const change = await service.request(workshop, original, manager, 'conflict-new@example.invalid');
+    const hash = createHash('sha256').update(change.token).digest('hex');
+    await expect(service.complete(hash, newUser)).rejects.toMatchObject({ status: 409 });
+    await pool.query('DELETE FROM workshop_memberships WHERE workshop_id=$1 AND user_id=$2', [workshop, manager]);
+    await expect(service.complete(hash, newUser)).rejects.toMatchObject({ status: 403 });
+    const state = await pool.query(`SELECT c.email,l.user_id,l.suspension_reason,e.verified_at
+      FROM customers c JOIN customer_account_links l ON l.customer_id=c.id
+      JOIN customer_email_changes e ON e.customer_id=c.id WHERE c.id=$1`, [original]);
+    expect(state.rows[0]).toMatchObject({ email: 'conflict-old@example.invalid', user_id: oldUser,
+      suspension_reason: 'email_change', verified_at: null });
+  });
+
+  it('exposes pending delivery failures without restoring access or allowing invitations', async () => {
+    const manager = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('api-manager','api-manager@example.invalid','Manager') RETURNING id")).rows[0].id;
+    await pool.query("INSERT INTO workshop_memberships (workshop_id,user_id,role) VALUES ($1,$2,'manager')", [workshop, manager]);
+    const row = (await pool.query(`INSERT INTO customers (workshop_id,name,phone,email,kind)
+      VALUES ($1,'API email client','8095550100','old-api@example.invalid','person') RETURNING id`, [workshop])).rows[0].id;
+    const managerBrowser = await browser(manager);
+    const staff = await browser(member);
+    const path = `${customers()}/${row}/email-change`;
+    expect((await staff('POST', path, { newEmail: 'new-api@example.invalid' })).status).toBe(403);
+    expect((await managerBrowser('POST', path, { newEmail: 'new-api@example.invalid' }, 'https://other.invalid')).status).toBe(403);
+    expect((await managerBrowser('POST', path, { newEmail: 'new-api@example.invalid', extra: true })).status).toBe(400);
+    const response = await managerBrowser('POST', path, { newEmail: 'new-api@example.invalid' });
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({ status: 'pending', verificationDelivery: 'not_confirmed', previousNotification: 'not_confirmed' });
+    expect(await (await managerBrowser('GET', path)).json()).toMatchObject({ status: 'pending', newEmail: 'new-api@example.invalid' });
+    expect((await managerBrowser('POST', `/api/workshops/${workshop}/customer-invitations`, { customerId: row })).status).toBe(409);
+    try {
+      vi.stubEnv('ZOHO_REGION', '');
+      vi.stubEnv('ZOHO_ACCOUNTS_DOMAIN', '');
+      vi.stubEnv('ZOHO_API_DOMAIN', '');
+      const nestResponse = await request(nest.getHttpServer()).post(path).set('x-synthetic-user', manager)
+        .set('Origin', env.FRONTEND_ORIGIN!).send({ newEmail: 'nest-api@example.invalid' }).expect(201);
+      expect(nestResponse.body).toMatchObject({ status: 'pending', verificationDelivery: 'not_confirmed', previousNotification: 'not_confirmed' });
+      const nestStatus = await request(nest.getHttpServer()).get(path).set('x-synthetic-user', manager).expect(200);
+      expect(nestStatus.body).toMatchObject({ status: 'pending', newEmail: 'nest-api@example.invalid' });
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('serializes measurement versions, snapshots and pagination', async () => {

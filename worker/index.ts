@@ -1,5 +1,6 @@
 import { Hono, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
+import { bodyLimit } from 'hono/body-limit';
 import { checkDatabase } from './database.js';
 import { createAuthRoutes, type AuthDependenciesFactory } from './auth/routes.js';
 import { createWorkshopsRoutes, type WorkshopsDatabaseFactory } from './workshops/routes.js';
@@ -11,6 +12,7 @@ import { createFinanceRoutes } from './finance/routes.js';
 import { createCalendarRoutes } from './calendar/routes.js';
 import { rateLimit } from './protections/rate-limit.js';
 import { scheduledMaintenance } from './protections/maintenance.js';
+import { createPublicRequestRoutes } from './public-requests/routes.js';
 
 export type WorkerBindings = {
   DATABASE_URL?: string;
@@ -22,6 +24,17 @@ export type WorkerBindings = {
   SESSION_SECRET?: string;
   GOOGLE_CALENDAR_REDIRECT_URI?: string;
   CALENDAR_TOKEN_KEY?: string;
+  ZOHO_REGION?: string;
+  ZOHO_ACCOUNTS_DOMAIN?: string;
+  ZOHO_API_DOMAIN?: string;
+  ZOHO_MAIL_ACCOUNT_ID?: string;
+  ZOHO_MAIL_FROM?: string;
+  ZOHO_MAIL_CONFIRMATION_FROM?: string;
+  ZOHO_MAIL_TO?: string;
+  ZOHO_MAIL_CACHE_KEY?: string;
+  ZOHO_CLIENT_ID?: string;
+  ZOHO_CLIENT_SECRET?: string;
+  ZOHO_REFRESH_TOKEN?: string;
 };
 
 const productionOrigin = 'https://tailor.kolectiv.com.do';
@@ -54,6 +67,17 @@ export function createApp(
       (context.env.ENVIRONMENT === 'development' && origin === developmentOrigin);
     return (allowed ? allowedCors : deniedCors)(context, next);
   });
+  const jsonBodyLimit = bodyLimit({
+    maxSize: 180 * 1024,
+    onError: (context) => context.json({ statusCode: 413, message: 'request entity too large' }, 413),
+  });
+  app.use('*', async (context, next) => {
+    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(context.req.method)
+      || !/^application\/json(?:\s*;|$)/i.test(context.req.header('Content-Type') ?? '')) {
+      return next();
+    }
+    return jsonBodyLimit(context, next);
+  });
   app.use('*', requestProtection);
 
   app.get('/', (context) => context.text('Hello World!'));
@@ -80,6 +104,7 @@ export function createApp(
   app.route('/api', createOrderAndReportRoutes(orderDatabase));
   app.route('/api', createFinanceRoutes(financeDatabase));
   app.route('/api', createCalendarRoutes(calendarDatabase));
+  app.route('/api', createPublicRequestRoutes());
   return app;
 }
 

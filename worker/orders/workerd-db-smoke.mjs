@@ -10,26 +10,46 @@ let container;
 let pool;
 let worker;
 try {
-  container = execFileSync('docker', ['run', '--pull=never', '--rm', '-d', '--name',
-    `kotailor-workerd-orders-${randomBytes(8).toString('hex')}`, '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
-    '-p', '127.0.0.1::5432', 'postgres:17-alpine'], { encoding: 'utf8' }).trim();
-  const port = Number(execFileSync('docker', ['port', container, '5432/tcp'], { encoding: 'utf8' }).trim().split(':').pop());
-  pool = new pg.Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', max: 12 });
+  const existingDatabase = process.env.KOTAILOR_TEST_DATABASE;
+  if (existingDatabase) {
+    assert.match(existingDatabase, /^kotailor_invitation_test_[a-f0-9]{32}$/);
+    pool = new pg.Pool({ database: existingDatabase, max: 12 });
+  } else {
+    container = execFileSync('docker', ['run', '--pull=never', '--rm', '-d', '--name',
+      `kotailor-workerd-orders-${randomBytes(8).toString('hex')}`, '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
+      '-p', '127.0.0.1::5432', 'postgres:17-alpine'], { encoding: 'utf8' }).trim();
+    const port = Number(execFileSync('docker', ['port', container, '5432/tcp'], { encoding: 'utf8' }).trim().split(':').pop());
+    pool = new pg.Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', max: 12 });
+  }
   let ready = false;
   for (let i = 0; i < 30; i++) {
     try { await pool.query('SELECT 1'); ready = true; break; } catch { await delay(500); }
   }
   assert(ready, 'Isolated PostgreSQL did not start');
+  if (existingDatabase) {
+    const existing = await pool.query(`SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','S','f') LIMIT 1`);
+    assert.equal(existing.rowCount, 0, 'The orders test database must be empty');
+  }
   for (const file of ['001_identity.sql', '002_clients.sql', '003_measurements.sql', '004_measurement_garments.sql',
     '005_garment_catalog.sql', '006_catalog_revision.sql', '007_orders.sql', '008_order_idempotency.sql',
+    '009_administrator_invitations.sql', '010_customer_invitations.sql',
     '013_order_status_history.sql', '014_order_responsible.sql', '024_order_payments.sql', '025_administrative_invoices.sql',
     '026_invoice_payment_links.sql', '027_invoice_issued_total_constraint.sql', '028_payment_reference.sql',
     '029_invoice_reissue_after_void.sql', '030_optional_invoice_tax.sql', '031_invoice_company_seal.sql',
-    '032_customer_address.sql', '033_workshop_commercial_name.sql', '034_catalog_laundry.sql', '035_order_quantity.sql', '036_worker_rate_limits.sql']) {
+    '032_customer_address.sql', '033_workshop_commercial_name.sql', '034_catalog_laundry.sql', '035_order_quantity.sql', '036_worker_rate_limits.sql',
+    '038_expenses_inventory.sql', '039_workshop_administrator_limits.sql',
+    '041_customer_invitation_revocation.sql', '042_customer_portal_suspension.sql',
+    '045_workshop_employees.sql', '046_order_production_costs.sql', '047_invitation_delivery_and_revocation.sql',
+    '048_workshop_audit_events.sql', '049_audit_tax_settings.sql',
+    '050_subscription_plan_catalog.sql', '055_saas_subscription_engine.sql']) {
     await pool.query(await readFile(`migrations/${file}`, 'utf8'));
   }
   const user = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('synthetic','test@example.invalid','Synthetic') RETURNING id")).rows[0].id;
   const workshop = (await pool.query("INSERT INTO workshops (name,itbis_basis_points) VALUES ('Synthetic',1800) RETURNING id")).rows[0].id;
+  await pool.query("UPDATE workshops SET subscription_plan='starter' WHERE id=$1", [workshop]);
+  await pool.query(`UPDATE workshop_subscriptions SET plan_code='starter', status='ACTIVE',
+    current_period_ends_at=NULL WHERE workshop_id=$1`, [workshop]);
   await pool.query("INSERT INTO workshop_memberships (workshop_id,user_id,role) VALUES ($1,$2,'owner')", [workshop, user]);
   const customer = (await pool.query("INSERT INTO customers (workshop_id,name,phone,kind) VALUES ($1,'Synthetic','8095550100','person') RETURNING id", [workshop])).rows[0].id;
   const catalog = (await pool.query(`INSERT INTO garment_catalog (workshop_id,name,category,base_price_cents,tax_treatment,measurement_garments,instructions)
@@ -168,6 +188,11 @@ try {
     ...(data === undefined ? {} : { body: JSON.stringify(data) }),
   });
   const root = `/api/workshops/${workshop}`;
+  assert.equal((await call(`${root}/order-settings`, 'PUT', { itbisBasisPoints: 1600 })).status, 200);
+  assert.equal((await call(`${root}/order-settings`, 'PUT', { itbisBasisPoints: 1800 })).status, 200);
+  assert.deepEqual((await pool.query(`SELECT previous_integer, next_integer FROM workshop_audit_events
+    WHERE workshop_id=$1 AND action='workshop.order_tax_settings_updated' ORDER BY created_at, id`, [workshop])).rows,
+  [{ previous_integer: 1800, next_integer: 1600 }, { previous_integer: 1600, next_integer: 1800 }]);
   const input = { requestId: randomUUID(), customerId: customer, catalogId: catalog, catalogRevision: 1,
     quantity: 2, subtotalCents: 20000, expectedTaxBasisPoints: 1800, measurementIds: [version],
     deliveryLocal: '2031-02-01T09:30', responsibleId: user };
@@ -176,6 +201,49 @@ try {
   const created = await Promise.all(attempts.map((r) => r.json()));
   assert.deepEqual(created[0], created[1]);
   const order = created[0].id;
+  const costUrl = `${root}/orders/${order}/production-costs`;
+  const labor = { requestId: randomUUID(), kind: 'labor', amountCents: 1500, description: 'Synthetic labor' };
+  const laborResponse = await call(costUrl, 'POST', labor);
+  assert.equal(laborResponse.status, 201, await laborResponse.clone().text());
+  const laborId = (await laborResponse.json()).id;
+  const laborRetry = await call(costUrl, 'POST', labor);
+  assert.equal(laborRetry.status, 201, await laborRetry.clone().text());
+  assert.equal((await laborRetry.json()).id, laborId);
+  const costSummary = await call(`${costUrl}?page=1&pageSize=10`, 'GET');
+  assert.equal(costSummary.status, 200, await costSummary.clone().text());
+  assert.equal((await costSummary.json()).totalCents, 1500);
+  const correctedLabor = await call(`${costUrl}/${laborId}/reverse`, 'POST', {
+    requestId: randomUUID(), reason: 'Synthetic correction',
+  });
+  assert.equal(correctedLabor.status, 201, await correctedLabor.clone().text());
+  assert.equal((await (await call(costUrl, 'GET')).json()).totalCents, 0);
+  const materialResponse = await call(`${root}/inventory/materials`, 'POST', {
+    name: 'Synthetic cloth', baseUnitCode: 'm', purchaseUnits: [],
+  });
+  assert.equal(materialResponse.status, 201, await materialResponse.clone().text());
+  const materialId = (await materialResponse.json()).id;
+  const materialList = await call(`${root}/inventory/materials`, 'GET');
+  assert.equal(materialList.status, 200, await materialList.clone().text());
+  const unitId = (await materialList.json()).materials.find((item) => item.id === materialId).units[0].id;
+  const adjustment = await call(`${root}/inventory/materials/${materialId}/adjustments`, 'POST', {
+    requestId: randomUUID(), direction: 'in', quantity: '5', unitId, totalCostCents: 500, reason: 'Synthetic stock',
+  });
+  assert.equal(adjustment.status, 201, await adjustment.clone().text());
+  const consumption = await call(costUrl, 'POST', {
+    requestId: randomUUID(), kind: 'material', materialId, unitId, quantity: '2', description: 'Synthetic material',
+  });
+  assert.equal(consumption.status, 201, await consumption.clone().text());
+  const consumptionId = (await consumption.json()).id;
+  assert.equal((await (await call(costUrl, 'GET')).json()).totalCents, 200);
+  const returned = await call(`${costUrl}/${consumptionId}/reverse`, 'POST', {
+    requestId: randomUUID(), reason: 'Synthetic return', returnMaterial: true,
+  });
+  assert.equal(returned.status, 201, await returned.clone().text());
+  assert.equal((await (await call(costUrl, 'GET')).json()).totalCents, 0);
+  const otherCost = await call(costUrl, 'POST', {
+    requestId: randomUUID(), kind: 'other', amountCents: 300, description: 'Synthetic supplies',
+  });
+  assert.equal(otherCost.status, 201, await otherCost.clone().text());
   const detail = await call(`${root}/orders/${order}`, 'GET');
   assert.equal(detail.status, 200);
   const record = await detail.json();
@@ -195,6 +263,9 @@ try {
   assert.equal(report.status, 200);
   const totals = await report.json();
   assert.equal(totals.summary.salesCents, 23600);
+  assert.equal(totals.production.netSalesCents, 20000);
+  assert.equal(totals.production.directCostsCents, 300);
+  assert.equal(totals.production.grossMarginCents, 19700);
   assert.equal(totals.monthly[0].salesCents, 23600);
   assert.equal(totals.topCustomers[0].salesCents, 23600);
   assert.equal(totals.topProducts[0].salesCents, 23600);
@@ -208,6 +279,9 @@ try {
   assert.equal(profileUpdate.status, 200);
   assert.equal((await profileUpdate.json()).tradeName, 'Synthetic Tailoring');
   assert.equal((await call(`${root}/invoice-tax-settings`, 'PUT', { allowInvoicesWithoutTax: true })).status, 200);
+  assert.deepEqual((await pool.query(`SELECT actor_id, previous_boolean, next_boolean FROM workshop_audit_events
+    WHERE workshop_id=$1 AND action='workshop.invoice_tax_settings_updated'`, [workshop])).rows,
+  [{ actor_id: user, previous_boolean: false, next_boolean: true }]);
   assert.equal((await call(`${root}/invoice-tax-settings`, 'PUT', { allowInvoicesWithoutTax: false }, 'https://attacker.invalid')).status, 403);
 
   const pendingOrder = (await pool.query(`INSERT INTO workshop_orders
@@ -325,6 +399,42 @@ try {
   })).status, 201);
   assert(!(await (await call(`${root}/payments/manual-receivables`, 'GET')).json()).invoices
     .some(({ id }) => id === manual.id));
+
+  await pool.query(`INSERT INTO workshop_monthly_order_usage (workshop_id,period_start,order_id,request_id)
+    SELECT $1,date_trunc('month', (clock_timestamp() AT TIME ZONE 'America/Santo_Domingo')::date)::date,
+      gen_random_uuid(),gen_random_uuid()
+    FROM generate_series(1, 49 - (SELECT count(*)::int FROM workshop_monthly_order_usage WHERE workshop_id=$1))`,
+  [workshop]);
+  await pool.query(`UPDATE workshop_order_sequences SET last_number=(
+    SELECT max(number) FROM workshop_orders WHERE workshop_id=$1
+  ) WHERE workshop_id=$1`, [workshop]);
+  const before = (await pool.query('SELECT count(*)::int AS count FROM workshop_orders WHERE workshop_id=$1', [workshop])).rows[0].count;
+  const sequence = (await pool.query('SELECT last_number FROM workshop_order_sequences WHERE workshop_id=$1', [workshop])).rows[0].last_number;
+  const lastSlot = await Promise.all([
+    call(`${root}/orders`, 'POST', { ...input, requestId: randomUUID() }),
+    call(`${root}/orders`, 'POST', { ...input, requestId: randomUUID() }),
+  ]);
+  assert.deepEqual(lastSlot.map(({ status }) => status).sort(), [201, 409]);
+  assert.equal((await pool.query('SELECT count(*)::int AS count FROM workshop_orders WHERE workshop_id=$1', [workshop])).rows[0].count, before + 1);
+  assert.equal((await pool.query('SELECT last_number FROM workshop_order_sequences WHERE workshop_id=$1', [workshop])).rows[0].last_number, sequence + 1);
+  assert.equal((await pool.query('SELECT count(*)::int AS count FROM workshop_monthly_order_usage WHERE workshop_id=$1', [workshop])).rows[0].count, 50);
+
+  if (process.env.KOTAILOR_SYNTHETIC_LOAD === 'true') {
+    const latencies = [];
+    const start = performance.now();
+    await Promise.all(Array.from({ length: 10 }, async () => {
+      for (let i = 0; i < 10; i++) {
+        const requestStart = performance.now();
+        const response = await call(`${root}/orders`, 'GET');
+        assert.equal(response.status, 200);
+        await response.arrayBuffer();
+        latencies.push(performance.now() - requestStart);
+      }
+    }));
+    latencies.sort((a, b) => a - b);
+    const total = performance.now() - start;
+    console.log(`Synthetic Workerd read load: 100/100, concurrency 10, p50 ${latencies[49].toFixed(1)} ms, p95 ${latencies[94].toFixed(1)} ms, p99 ${latencies[98].toFixed(1)} ms, total ${total.toFixed(1)} ms, ${(100000 / total).toFixed(1)} requests/s.`);
+  }
 
   assert(transactions >= 3);
   console.log('Workerd orders, reports, invoices, payments and documents passed with isolated PostgreSQL.');

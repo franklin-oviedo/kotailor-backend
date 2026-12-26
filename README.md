@@ -5,6 +5,35 @@ clientes, catálogo, órdenes, agenda y facturación administrativa.
 No se deben utilizar datos reales de clientes hasta completar los controles de
 seguridad, los procedimientos de recuperación y la revisión legal.
 
+### Consultas del portal del cliente
+
+NestJS y Worker exponen `GET /api/client/workshops/:workshopId/catalog` y
+`GET /api/client/workshops/:workshopId/contact`, con sesión vigente,
+`Cache-Control: no-store` y vinculación en `customer_account_links` para la
+sastrería solicitada. No basta una membresía administrativa para consultar los
+datos del portal. El flujo de cliente acepta vínculos `customer_account_links`
+independientes de las membresías administrativas.
+
+El catálogo reutiliza `garment_catalog`, admite `search`, `category`, `page` y
+`pageSize`, y devuelve categorías existentes, plantillas requeridas y precios
+base en centavos. No expone instrucciones internas ni operaciones de escritura.
+Contacto publica únicamente nombre comercial (o nombre de la sastrería), logo,
+teléfono, correo y dirección registrada de `workshop_billing_profiles`; no
+devuelve RNC, razón social, sello ni campos de auditoría. Los datos no
+configurados son nulos. No se añaden campos ficticios de WhatsApp, horarios,
+redes, imágenes de servicios o existencias, ni se requieren migraciones nuevas.
+
+La suite aislada `worker/portal/integration.test.ts` comprueba ambas
+implementaciones contra PostgreSQL temporal, sin cargar la configuración de
+producción:
+`$env:RUN_WORKER_DB_INTEGRATION='true'; npm run test:worker -- worker/portal/integration.test.ts`.
+Requiere Docker y la imagen local `postgres:17-alpine`.
+
+El CI ejecuta las pruebas del Worker sin base de datos y su smoke Workerd con
+respuestas sintéticas de Prisma. Las suites de integración Worker con PostgreSQL
+quedan omitidas salvo que se habiliten explícitamente en una base desechable;
+el smoke no verifica conectividad con el proveedor real.
+
 ### Acceso con Google en desarrollo
 
 1. Copia `.env.example` a `.env` en la raíz del backend. `.env` está excluido
@@ -38,6 +67,86 @@ seguridad, los procedimientos de recuperación y la revisión legal.
    Usa `localhost` de forma consistente; no mezcles `localhost` y `127.0.0.1`
    porque las cookies de sesión dependen del nombre de host.
 
+   ### Solicitudes públicas mediante Zoho Mail
+
+   La página de acceso permite solicitar la creación de una sastrería; la página
+   principal incluye un formulario independiente para solicitar información.
+   `POST /api/public/requests` valida los datos, exige el origen frontend y aplica
+   un límite de 15 solicitudes por minuto por IP. Las solicitudes se envían al
+   buzón configurado; no crean cuentas, talleres ni permisos. Un administrador
+   debe revisar cada solicitud de acceso. Por ahora, el inicio de sesión exige
+   que la cuenta ya pertenezca a una sastrería; los flujos de invitación, acceso
+   root y clientes sin membresía quedan pendientes de refinamiento. Tras enviar
+   la notificación al equipo, se intenta
+   enviar al solicitante una confirmación automática desde el remitente configurado
+   para confirmaciones.
+   Si no se puede confirmar este segundo envío, la interfaz avisa sin pedir que se
+   reenvíe la solicitud. Que Zoho acepte un correo no garantiza su entrega.
+
+   Antes de habilitar los formularios:
+
+   1. Aplica las migraciones, incluida `037_zoho_mail_tokens.sql`, con
+      `npm run db:migrate`. El Worker también necesita `036_worker_rate_limits.sql`.
+   2. En la consola de Zoho registra un cliente OAuth de tipo Server-based
+      Application con la URI `http://localhost:3000/api/auth/zoho/callback`.
+      En el `.env` local configura `ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET`,
+      `ZOHO_REDIRECT_URI` con esa misma URI. Define `ZOHO_REGION` con la región
+      de tu cuenta (`us`, `eu`, `in`, `au`, `jp` o `ca`) o configura ambos
+      `ZOHO_ACCOUNTS_DOMAIN` y `ZOHO_API_DOMAIN` para la misma región, por
+      ejemplo `https://accounts.zoho.com` y `https://mail.zoho.com`. Si configuras
+      región y dominios, deben coincidir. No compartas credenciales.
+   3. Con el puerto 3000 libre y el backend detenido, ejecuta desde esta carpeta:
+
+      ```powershell
+      npm run zoho:authorize
+      ```
+
+      Abre en el navegador la dirección local indicada en la terminal y autoriza
+      la cuenta remitente. El asistente solicita únicamente
+      `ZohoMail.messages.CREATE`, guarda el refresh token en `.env` sin mostrarlo
+      y, si falta, genera `ZOHO_MAIL_CACHE_KEY`. No reemplaza un refresh token
+      existente. El archivo debe existir antes de ejecutar el comando. Después
+      puedes iniciar nuevamente el backend.
+   4. Configura `ZOHO_MAIL_ACCOUNT_ID` con el identificador numérico de la cuenta
+      de Zoho Mail, `ZOHO_MAIL_FROM` con el remitente autorizado del aviso interno,
+      `ZOHO_MAIL_CONFIRMATION_FROM` con el remitente autorizado de confirmaciones
+      y `ZOHO_MAIL_TO` con el buzón donde el equipo recibirá las solicitudes.
+      Ambos remitentes deben estar asociados a la cuenta autorizada.
+      El asistente no consulta el identificador: la
+      [API de cuentas de Zoho Mail](https://www.zoho.com/mail/help/api/get-all-users-accounts.html)
+      requiere un alcance adicional de lectura. Consulta también la
+      [guía OAuth de Zoho Mail](https://www.zoho.com/mail/help/api/using-oauth-2.html)
+      y la [API de envío](https://www.zoho.com/mail/help/api/post-send-an-email.html).
+   5. Mantén `ZOHO_MAIL_CACHE_KEY` (32 bytes en base64url sin relleno) como secreto
+      y usa la misma clave en todas las instancias; al cambiarla se renovará el
+      token de acceso. Para producción configura los valores correspondientes
+      mediante el gestor de secretos del servidor; el `.env` local no se despliega
+      automáticamente.
+   6. En Cloudflare configura los secretos y variables correspondientes en el
+      Worker, sin incorporarlos al frontend ni a Git. Sin configuración o ante un
+      fallo del aviso interno, el endpoint devuelve 503 y no anuncia un envío
+      exitoso. Si el aviso interno se acepta pero no se puede confirmar el correo
+      al solicitante, responde 202 con `confirmationSent: false`.
+      La firma de KOTAILOR se incluye como HTML en la confirmación y no modifica
+      la firma del buzón.
+      Los registros indican si falta alguna variable o si falló la autorización,
+      conexión o entrega, sin registrar valores de configuración ni solicitudes.
+      Una interrupción durante el envío puede dejar el resultado incierto: revisa
+      el buzón antes de reenviar. Que Zoho acepte el envío no garantiza la entrega.
+
+   Los datos del formulario se envían como correo HTML mediante HTTPS a través de
+   Zoho Mail; la firma de la confirmación usa una imagen pública del frontend, que
+   debe desplegarse antes que el backend y puede estar bloqueada por el cliente
+   de correo. La
+   base de datos solo conserva el token temporal cifrado, no las solicitudes. El
+   acceso al buzón, la retención de correos y las políticas de privacidad deben
+   revisarse antes del uso real. El límite por IP no reemplaza protección de
+   abuso a nivel de plataforma: las confirmaciones se envían a direcciones no
+   verificadas, por lo que se requieren controles adicionales antes de habilitar
+   los formularios públicamente. La prueba `npm run worker:calendar-db-smoke`
+   comprueba también los dos formularios, la renovación concurrente y el cifrado
+   contra PostgreSQL desechable y respuestas sintéticas; no contacta a Zoho.
+
 El inicio de sesión lleva a `/inicio`. Con un taller seleccionado se
 pueden listar, buscar y crear clientes desde `/clientes`; las operaciones
 comprueban la membresía del taller y las escrituras verifican el origen.
@@ -47,6 +156,21 @@ No se crean clientes de ejemplo automáticamente. La ficha permite guardar
 versiones verificadas de medidas en centímetros para pantalón de damas, camisas,
 chaquetas y vestidos. Cada versión registra al usuario verificador y conserva
 las anteriores por prenda. Todos los miembros del taller pueden verificar.
+La edición de la ficha está disponible únicamente para el propietario y el
+encargado, con revisión para rechazar cambios concurrentes. El correo se
+excluye de esta edición y se cambia mediante el procedimiento de verificación
+descrito abajo. La API requiere las migraciones `043_customer_profile_revision.sql`
+y `044_customer_email_changes.sql`.
+
+Los propietarios y encargados pueden consultar y registrar costos directos en
+`/api/workshops/:workshopId/orders/:orderId/production-costs`. Los materiales
+descuentan existencias y conservan su costo histórico; las correcciones son
+compensatorias y registran si se devuelve el material. Mano de obra, servicios
+externos y otros costos se registran por separado. El historial es paginado y
+su resumen corresponde a una lectura consistente. El reporte ejecutivo muestra
+los costos actuales de órdenes creadas en el período y los gastos operativos
+de todo el taller por separado. Requiere `046_order_production_costs.sql`,
+aplicada a la base local autorizada, pero no a producción.
 El catálogo de `/servicios` permite buscar, crear y editar servicios para el
 taller, con precio en centavos de DOP, clasificación tributaria y plantillas de
 medidas. Todos los miembros pueden crear entradas. El sistema no determina la
@@ -99,20 +223,122 @@ invitar a otro administrador. Los enlaces vencen después de 168 horas, solo
 puede aceptarlos la cuenta Google del correo indicado y el servidor almacena
 únicamente el hash del token. La aceptación y la concesión del permiso se
 registran transaccionalmente. La aplicación permite generar y aceptar estas
-invitaciones y seleccionar un taller. El enlace debe compartirse manualmente
-con la persona invitada.
+invitaciones y seleccionar un taller. Tras crear una invitación, Nest y Worker
+intentan enviarla mediante Zoho y devuelven el enlace para compartirlo de forma
+segura. `delivery: accepted` indica aceptación por el proveedor, no entrega;
+`not_confirmed` permite compartir el enlace o generar otro. La entrega real
+requiere validar Zoho con destinatarios de prueba autorizados.
 
-Los administradores y encargados del taller también pueden invitar clientes.
-Tras iniciar sesión con el correo verificado de la invitación, la persona puede
-seleccionar una ficha del mismo taller con ese correo o crear una ficha nueva
-con nombre y teléfono. Las fichas sin correo coincidente no se pueden vincular.
+El propietario puede invitar empleados a su propia sastrería mediante
+`POST /api/workshops/:workshopId/staff-invitations` con `{ "email": "..." }`.
+Se reutiliza la aceptación de invitaciones existente y se asigna el rol
+operativo `staff`, sin permisos para invitar al equipo ni gestionar pagos o
+facturas. La invitación consume un cupo al aceptarse y no reserva cupos antes;
+el límite del plan se verifica al emitir y al aceptar. No puede reemplazar un
+rol administrativo existente por `staff`. Con `resend: true` se invalidan los
+enlaces pendientes anteriores del mismo correo en la sastrería.
+La migración `045_workshop_employees.sql` conserva un registro de empleados
+actuales y de invitaciones aceptadas. Propietarios y encargados consultan
+`GET /api/workshops/:workshopId/employees` con paginación; solo el propietario
+puede retirar un acceso mediante
+`POST /api/workshops/:workshopId/employees/:employeeId/remove` con `{}`.
+La baja elimina la membresía de ese taller, libera el cupo e invalida las
+invitaciones de membresía pendientes para el correo actual; conserva la
+identidad, las asignaciones históricas, las relaciones con otros talleres y
+los vínculos de cliente. La reactivación exige una nueva invitación. Se
+registran las concesiones y bajas nuevas, no un historial retroactivo completo.
+Esta versión requiere la migración 045 antes de iniciar la API.
+
+Los administradores y encargados del taller también pueden invitar clientes
+desde una ficha existente con correo válido. La invitación solo autoriza la
+vinculación de esa ficha con la cuenta de Google correspondiente; no permite
+seleccionar ni crear otra ficha.
 Una cuenta puede vincularse a distintos talleres, con una ficha por taller. La
-invitación vence a las 168 horas y debe compartirse manualmente; no se envían
-correos automáticamente. El acceso y el inicio del portal muestran los talleres
+invitación vence a las 168 horas. La reemisión con `resend: true` invalida los
+enlaces pendientes de esa ficha. El acceso y el inicio del portal muestran los talleres
 vinculados a la sesión y permiten consultar las últimas medidas verificadas de la
 ficha vinculada en cada taller. La lista del portal requiere al menos un vínculo
 como cliente; ser administrador no concede acceso a datos de otros clientes.
 Una cuenta con ambos perfiles solo puede consultar sus propias fichas vinculadas.
+
+`GET /api/workshops/:workshopId/invitations` lista el historial paginado de la
+sastrería con `kind=all|customer|team` y `status=all|pending|accepted|revoked|inactive`.
+El propietario consulta clientes y equipo; el encargado, solo clientes. El estado
+`inactive` filtra tanto vencidas como revocadas. Las revocaciones nuevas se
+identifican con actor y fecha; las anteriores pueden aparecer como vencidas o
+reemplazadas sin registro. Pendiente no garantiza que el emisor conserve permisos
+ni que exista cupo. La migración `047_invitation_delivery_and_revocation.sql`
+conserva el resultado observado del envío, no la entrega en el buzón; está
+aplicada a la base local autorizada, no a producción. Los
+registros anteriores y los fallos al guardar el resultado aparecen sin registro.
+No se devuelven tokens ni enlaces en el historial.
+Soporte puede consultar `GET /api/admin/invitations` con filtro de estado y
+paginar las invitaciones emitidas por plataforma. Mediante
+`POST /api/admin/invitations/:invitationId/resend` (cuerpo `{}`) puede renovar
+una invitación no aceptada sin crear otra sastrería; se invalidan los enlaces
+pendientes anteriores del mismo destinatario y alta. Ambas rutas exigen
+permisos de plataforma.
+
+La migración `041_customer_invitation_revocation.sql` permite consultar y
+revocar los enlaces pendientes y vigentes de una ficha mediante
+`GET /api/workshops/:workshopId/customers/:customerId/customer-invitations` y
+`POST /api/workshops/:workshopId/customers/:customerId/customer-invitations/revoke`
+(cuerpo `{}`). Solo propietarios y encargados autorizados de la sastrería pueden
+usarlos. Se registran actor y fecha de revocación; no se revocan invitaciones ya
+aceptadas ni se suspende un vínculo activo. La auditoría transversal sigue
+pendiente. Aplica la migración antes de usar estas rutas.
+
+La migración `048_workshop_audit_events.sql` registra cada edición confirmada de
+ficha en la misma transacción: sastrería, actor, ficha, fecha y nombres de campos
+modificados, sin guardar sus valores. `GET /api/workshops/:workshopId/audit-events`
+reúne esas ediciones con eventos existentes de acceso, invitaciones, cambios de
+estado de órdenes, revisiones de facturas, pagos, gastos, movimientos de
+inventario y costos de producción. No devuelve destinatarios, tokens,
+descripciones ni snapshots de esas operaciones.
+Solo el propietario o encargado de la misma sastrería pueden consultarlos;
+soporte no obtiene acceso implícito. La vista es parcial y no reconstruye
+ediciones anteriores. Los eventos nuevos son append-only y sus referencias
+impiden borrar la sastrería o el actor mientras existan. La política inicial de
+retención se documenta en el workspace, pero aún no hay procesos de purga,
+anonimización o bloqueo legal implementados. Antes de implementar una baja o
+supresión se deberá resolver explícitamente esta dependencia.
+Aplicar la migración antes de iniciar la nueva versión de la API.
+La migración `049_audit_tax_settings.sql` amplía ese historial con los valores
+anterior y nuevo de la tasa configurada para órdenes y de la opción de facturas
+sin impuesto. Solo registra cambios efectivos; ambos ajustes siguen reservados
+al propietario. No determina el tratamiento fiscal del taller.
+
+Para limitar la API Nest a la máquina local durante desarrollo, inicia el
+proceso con `API_BIND_HOST=localhost`. Si no se configura, se conserva el
+comportamiento de escucha anterior; en despliegues el host debe configurarse
+según la infraestructura aprobada.
+
+La migración `042_customer_portal_suspension.sql` permite al propietario
+suspender y reactivar un vínculo mediante
+`GET /api/workshops/:workshopId/customers/:customerId/portal-access` y
+`POST /api/workshops/:workshopId/customers/:customerId/portal-access/suspend`
+o `/reactivate` (cuerpo `{}`). La suspensión cierra todas las sesiones del
+portal de esa persona, incluidas las asociadas con otros talleres, sin cerrar
+sus sesiones administrativas. El vínculo y los borradores se conservan; otras
+vinculaciones siguen habilitadas al iniciar una nueva sesión. La reactivación
+exige el mismo correo y no permite eludir una suspensión por cambio de correo.
+Aplica la migración antes de iniciar la nueva versión de la API.
+
+El propietario o encargado puede solicitar un cambio de correo mediante
+`POST /api/workshops/:workshopId/customers/:customerId/email-change` con
+`{ "newEmail": "..." }`; el mismo endpoint con `GET` informa su estado.
+La solicitud suspende el vínculo, revoca invitaciones pendientes y cierra las
+sesiones del portal de la persona en todos sus talleres. Zoho envía un enlace
+de un solo uso, válido 24 horas, al nuevo correo y un aviso sin enlace al
+anterior. La persona debe autenticarse con la cuenta de Google del nuevo correo.
+Si el vínculo ya estaba suspendido manualmente, sigue suspendido al verificar.
+Una ficha sin vínculo no obtiene acceso al portal por verificar su correo.
+El estado `accepted` significa aceptación por el proveedor, no entrega;
+`not_confirmed` exige atención y permite solicitar un enlace nuevo. Un fallo del
+aviso al correo anterior se registra, pero no impide verificar el nuevo.
+Esta versión requiere `044_customer_email_changes.sql` antes de iniciar la API.
+La migración y el envío con Google y Zoho reales requieren validación y
+autorización en cada entorno antes de su uso.
 Los borradores personales se guardan por ficha y
 prenda, sin compartirlos con el taller ni alterar versiones verificadas. Un
 borrador completo y guardado se puede enviar con confirmación explícita. Solo
@@ -182,7 +408,7 @@ LA DGII”. No se emiten NCF/e-CF ni se realizan integraciones con DGII. El
 perfil fiscal y la clasificación de ITBIS no constituyen asesoría ni validación
 tributaria; deben ser confirmados por el taller con su asesor.
 
-La edición y eliminación de clientes y los reportes fiscales siguen fuera del
+La eliminación de clientes y los reportes fiscales siguen fuera del
 alcance de esta fase. El resumen ejecutivo de taller está disponible en
 `GET /api/workshops/:workshopId/reports/executive`; solo propietarios y
 encargados pueden consultarlo. Requiere `from` y `to` en formato `YYYY-MM-DD`
@@ -191,8 +417,45 @@ desde órdenes, facturación administrativa desde facturas emitidas, ingresos
 desde cobros netos de devoluciones, clientes, órdenes y prendas solicitadas.
 Los importes usan centavos y las fechas operativas usan `America/Santo_Domingo`.
 No incluye informes fiscales ni se debe interpretar como información autorizada
-por la DGII. El esquema actual no almacena cantidades disponibles ni mínimos de
-inventario, por lo que ese indicador no se reporta como cero.
+por la DGII. El catálogo no usa las existencias para disponibilidad de servicios u órdenes.
+El módulo básico de inventario almacena materiales y saldos, pero no define
+mínimos ni integra consumo con producción; los reportes no presentan esos
+indicadores como cero.
+
+### Gastos e inventario básico
+
+La sección `GET /api/workshops/:workshopId/expense-categories`,
+`GET|POST /api/workshops/:workshopId/expenses` y las rutas
+`/api/workshops/:workshopId/inventory/*` están limitadas a propietarios y
+encargados del taller. La migración `038_expenses_inventory.sql` crea categorías
+y gastos operativos separados de las recepciones de materiales y de los pagos
+a proveedores. Los importes se expresan en centavos DOP; los registros llevan
+claves idempotentes y snapshots.
+
+Los materiales conservan unidad base y presentaciones compatibles de longitud,
+masa, volumen o conteo. Las recepciones confirman líneas, impuestos informados
+con decisión explícita por línea, cargos prorrateados por mayores residuos,
+movimientos inmutables y costo promedio móvil en una transacción. Las salidas
+normales no alteran el costo promedio y no pueden generar saldo negativo. Una
+compensación vinculada revierte exactamente una vez la cantidad y el costo
+registrados en el movimiento original y recalcula el promedio según el valor
+restante. Una entrada manual no vinculada exige costo total indicado por el usuario.
+
+Los pagos parciales se vinculan a una recepción, actualizan el total pagado y
+saldo pendiente calculados desde el historial, y bloquean excedentes bajo
+concurrencia. Los pagos confirmados son append-only. Ninguna recepción crea un
+gasto operativo ni pago crea un movimiento de inventario. Esta fase no agrega
+órdenes de compra, proveedores maestros, conciliación, adjuntos, mínimos,
+consumo por producción, rentabilidad ni clasificación/cálculo fiscal. La
+migración no se aplica automáticamente: sigue el procedimiento versionado
+habitual y no se desplegó durante esta implementación.
+
+Las pruebas focalizadas del servicio están en
+`src/inventory/inventory-math.spec.ts` y `src/inventory/inventory.schema.spec.ts`.
+La integración Worker con PostgreSQL aislado cubre el prorrateo, snapshots,
+idempotencia, autorización, saldo negativo, pagos concurrentes y trazabilidad
+en `worker/finance/inventory.integration.test.ts`; requiere
+`RUN_WORKER_DB_INTEGRATION=true` y la imagen local `postgres:17-alpine`.
 El campo de autorización de contacto solo registra una elección; aún no existe
 un procedimiento de gestión o auditoría de consentimientos.
 
@@ -355,17 +618,30 @@ npm run lint
 ```
 
 Las pruebas HTTP de acceso sustituyen Google y la base de datos por dobles de
-prueba; no reemplazan la validación con PostgreSQL y credenciales reales. Para
-ejecutar además la prueba de sesión contra la base de datos configurada:
+prueba; no reemplazan la validación con PostgreSQL y proveedores reales. Las
+pruebas de integración Nest crean datos que incluyen historiales inmutables:
+requieren una base local desechable y no borran sus registros individualmente.
+No se deben ejecutar contra la base de la aplicación.
 
-```powershell
-$env:RUN_DB_INTEGRATION = 'true'
-npm run test:e2e
-Remove-Item Env:\RUN_DB_INTEGRATION
-```
+Crea una base sintética vacía con nombre `kotailor_invitation_test_` seguido de
+32 caracteres hexadecimales minúsculos y aplícale las migraciones. Configura
+explícitamente los valores sintéticos que exige la aplicación, establece
+`RUN_DB_INTEGRATION=true`, `RUN_DB_INTEGRATION_ISOLATED=true` y
+`TEST_DATABASE_URL` con la URL de esa base local; luego ejecuta
+`npm run test:e2e`. Las suites no cargan `.env` y utilizan la URL de prueba,
+no `DATABASE_URL`. Al finalizar, elimina únicamente la base desechable y su
+rol de prueba. `RUN_COSTS_HTTP_INTEGRATION=true` requiere otra base sintética
+vacía, `KOTAILOR_TEST_DATABASE` y la conexión PostgreSQL explícita en las
+variables `PG*`, porque esa suite aplica sus propias migraciones. Ninguna de
+estas pruebas verifica el intercambio real con Google.
 
-La prueba crea un usuario de prueba identificado de forma única y lo elimina al
-terminar. No prueba el intercambio real con Google.
+Para medir lecturas sintéticas del Worker, usa otra base desechable vacía con
+el mismo formato de nombre, configura explícitamente su conexión PostgreSQL y
+`KOTAILOR_TEST_DATABASE`, y ejecuta `node worker/orders/workerd-db-smoke.mjs` con
+`KOTAILOR_SYNTHETIC_LOAD=true` y el Worker previamente compilado. La prueba
+informa p50, p95, p99 y solicitudes por segundo para 100 lecturas concurrentes
+en grupos de 10; no estima la capacidad de producción. Sin
+`KOTAILOR_TEST_DATABASE`, el script intenta crear un contenedor.
 
 <p align="center">
   <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>

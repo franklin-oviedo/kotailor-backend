@@ -9,6 +9,7 @@ import { AuthController } from './auth/auth.controller.js';
 import { GoogleIdentityProvider } from './auth/google-identity.js';
 import { IdentityRepository } from './auth/identity.repository.js';
 import { CustomersController } from './customers/customers.controller.js';
+import { CustomerEmailChangeController } from './customers/customer-email-change.controller.js';
 import { ClientPortalController } from './customers/client-portal.controller.js';
 import { CatalogController } from './catalog/catalog.controller.js';
 import { OrdersController } from './orders/orders.controller.js';
@@ -33,12 +34,19 @@ import { InvoicesController } from './invoices/invoices.controller.js';
 import { InvoicesService } from './invoices/invoices.service.js';
 import { ReportsController } from './reports/reports.controller.js';
 import { ReportsService } from './reports/reports.service.js';
+import { PublicRequestsController } from './public-requests/public-requests.controller.js';
+import { InventoryService } from './inventory/inventory.service.js';
+import { InventoryController } from './inventory/inventory.controller.js';
+import { ProductionCostsService } from './inventory/production-costs.service.js';
+import { PortalPrivacyRequestsController, WorkshopPrivacyHoldsController, WorkshopPrivacyQueueController, WorkshopPrivacyRequestsController } from './privacy/privacy-requests.controller.js';
+import { SubscriptionPlansController } from './subscriptions/subscription-plans.controller.js';
+import { SubscriptionEngineController } from './subscriptions/subscription-engine.controller.js';
 
 @Module({
   imports: [
     ThrottlerModule.forRoot({ throttlers: [{ ttl: 60000, limit: 120 }] }),
   ],
-  controllers: [AppController, AuthController, CustomersController, ClientPortalController, CatalogController, OrdersController, WorkshopsController, CalendarConnectionController, WorkshopAppointmentsController, CustomerAppointmentsController, PaymentsController, WorkshopPaymentsController, InvoicesController, ReportsController],
+  controllers: [AppController, AuthController, CustomersController, CustomerEmailChangeController, ClientPortalController, CatalogController, OrdersController, WorkshopsController, CalendarConnectionController, WorkshopAppointmentsController, CustomerAppointmentsController, PaymentsController, WorkshopPaymentsController, InvoicesController, ReportsController, PublicRequestsController, InventoryController, PortalPrivacyRequestsController, WorkshopPrivacyHoldsController, WorkshopPrivacyQueueController, WorkshopPrivacyRequestsController, SubscriptionPlansController, SubscriptionEngineController],
   providers: [
     AppService,
     { provide: CONFIGURATION, useFactory: readConfiguration },
@@ -58,6 +66,8 @@ import { ReportsService } from './reports/reports.service.js';
     GoogleCalendarEvents,
     AppointmentsService,
     PaymentsService,
+    InventoryService,
+    ProductionCostsService,
     InvoicesService,
     ReportsService,
     { provide: CALENDAR_OAUTH_CLIENT, useFactory: createCalendarOAuthClient, inject: [CONFIGURATION] },

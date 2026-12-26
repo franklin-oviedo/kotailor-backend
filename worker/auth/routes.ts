@@ -132,12 +132,23 @@ export function createAuthRoutes(factory: AuthDependenciesFactory = defaultDepen
       return failure(context, config, 'google_unavailable', destination);
     }
     const user = await deps.store.signIn(identity);
+    const authorized = destination === 'client_portal'
+      ? await deps.store.hasCustomerAccess(user.id, session?.pendingInvitation)
+      : await deps.store.hasWorkshopAccess(user.id, session?.pendingInvitation);
+    if (!authorized) {
+      if (sid) await deps.store.destroySession(sid);
+      deleteCookie(context, SESSION_COOKIE, {
+        path: '/', httpOnly: true, secure: config.production, sameSite: 'Lax',
+      });
+      return failure(context, config, 'no_workshop', destination);
+    }
     const now = Date.now();
     const expiresAt = now + SESSION_DURATION_MS;
     const newSid = newSessionId();
     const data: SessionData = {
       cookie: cookieData(config, expiresAt, SESSION_DURATION_MS),
       pendingInvitation: session?.pendingInvitation,
+      authDestination: destination,
       userId: user.id,
       authenticatedUntil: expiresAt,
     };
@@ -158,9 +169,20 @@ export function createAuthRoutes(factory: AuthDependenciesFactory = defaultDepen
     }
     const user = await deps.store.findUser(session.userId);
     if (!user) return error(context, 401, 'User no longer exists');
+    const authorized = session.authDestination === 'client_portal'
+      ? await deps.store.hasCustomerAccess(session.userId, session.pendingInvitation)
+      : await deps.store.hasWorkshopAccess(session.userId, session.pendingInvitation);
+    if (!authorized) {
+      if (sid) await deps.store.destroySession(sid);
+      deleteCookie(context, SESSION_COOKIE, {
+        path: '/', httpOnly: true, secure: config.production, sameSite: 'Lax',
+      });
+      return error(context, 401, 'no_workshop');
+    }
+    const workshops = await deps.store.memberships(session.userId);
     return context.json({
       user,
-      workshops: await deps.store.memberships(session.userId),
+      workshops,
       platformAdministrator: await deps.store.isPlatformAdministrator(session.userId),
       canCreateWorkshop: await deps.store.canCreateWorkshop(session.userId),
     });

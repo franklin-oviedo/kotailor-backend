@@ -9,6 +9,8 @@
   "scripts": {
     "build": "nest build",
     "db:migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
+    "prezoho:authorize": "npm run build",
+    "zoho:authorize": "node --env-file-if-exists=.env dist/public-requests/zoho-authorize.js",
     "deploy": "nest deploy",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",

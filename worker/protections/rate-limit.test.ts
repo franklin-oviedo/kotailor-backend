@@ -27,7 +27,12 @@ describe('shared Worker request protection', () => {
     for (const [method, path] of [
       ['GET', '/api/auth/google'], ['GET', '/api/auth/google/client'],
       ['POST', '/api/admin/invitations'], ['POST', '/api/invitations/stage'],
-      ['POST', '/api/workshops/one/administrator-invitations'], ['POST', '/api/workshops/one/customer-invitations'],
+      ['POST', '/api/public/requests'],
+      ['POST', '/api/workshops/one/administrator-invitations'], ['POST', '/api/workshops/one/staff-invitations'],
+      ['POST', '/api/workshops/one/employees/two/remove'],
+      ['POST', '/api/workshops/one/customer-invitations'],
+      ['POST', '/api/workshops/one/customers/two/customer-invitations/revoke'],
+      ['POST', '/api/workshops/one/customers/two/portal-access/suspend'],
     ]) {
       await request(path, method);
       expect(db.$queryRaw.mock.calls.at(-1)?.[2]).toBe(15);

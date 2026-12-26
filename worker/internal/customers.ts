@@ -1,5 +1,10 @@
 import { Hono } from 'hono';
-import { customerSchema } from '../../src/customers/customer.schema.js';
+import { customerEditSchema, customerSchema } from '../../src/customers/customer.schema.js';
+import { changedCustomerProfileFields } from '../../src/customers/customer-profile-audit.js';
+import { CustomerEmailChangeError, CustomerEmailChangeService } from '../../src/customers/customer-email-change.service.js';
+import { deliverCustomerEmailChange } from '../../src/customers/customer-email-delivery.js';
+import { readMailConfig, ZohoMail } from '../../src/public-requests/zoho-mail.js';
+import { customerEmailChangeSchema } from '../../src/workshops/invitation.schema.js';
 import { measurementCatalog, measurementSchema, MeasurementGarment } from '../../src/customers/measurement.schema.js';
 import type { SqlClient } from '../workshops/service.js';
 import {
@@ -89,12 +94,89 @@ export function customerRoutes(factory: DatabaseFactory) {
     await membership(db, user, workshop);
     const rows = await db.$queryRaw<Record<string, unknown>[]>`
       SELECT c.id, c.name, c.phone, c.email, c.kind, c.address, c.document_kind AS "documentKind",
-        c.document_number AS "documentNumber", c.contact_authorized AS "contactAuthorized", c.created_at AS "createdAt"
+        c.document_number AS "documentNumber", c.contact_authorized AS "contactAuthorized", c.created_at AS "createdAt",
+        c.profile_revision AS revision
       FROM customers c JOIN workshop_memberships m ON m.workshop_id = c.workshop_id
       WHERE c.workshop_id = ${workshop}::uuid AND c.id = ${customer}::uuid AND m.user_id = ${user}::uuid
     `;
     if (!rows.length) return fail(404, 'Customer not found');
     return c.json({ ...rows[0], measurementCatalog });
+  }));
+
+  routes.put(`${path}/:customerId`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    const customer = id(c, 'customerId');
+    origin(c, frontend);
+    const parsed = customerEditSchema.safeParse(await body(c));
+    if (!parsed.success) return fail(400, 'Invalid customer data');
+    const item = parsed.data;
+    const updated = await db.$transaction(async (tx) => {
+      const roles = await tx.$queryRaw<unknown[]>`
+        SELECT 1 FROM workshop_memberships WHERE workshop_id = ${workshop}::uuid AND user_id = ${user}::uuid
+          AND role IN ('owner', 'manager') FOR SHARE
+      `;
+      if (!roles.length) return fail(403, 'Workshop manager required');
+      const current = await tx.$queryRaw<{
+        revision: number; name: string; phone: string; address: string | null;
+        kind: typeof item.kind; documentKind: typeof item.documentKind;
+        documentNumber: string | null; contactAuthorized: boolean;
+      }[]>`
+        SELECT profile_revision AS revision, name, phone, address, kind, document_kind AS "documentKind",
+          document_number AS "documentNumber", contact_authorized AS "contactAuthorized"
+        FROM customers WHERE workshop_id = ${workshop}::uuid
+          AND id = ${customer}::uuid FOR UPDATE
+      `;
+      if (!current.length) return fail(404, 'Customer not found');
+      if (current[0].revision !== item.revision) return fail(409, 'Customer changed');
+      const changedFields = changedCustomerProfileFields(current[0], { ...item, address: item.address ?? null });
+      const rows = await tx.$queryRaw<Record<string, unknown>[]>`
+        UPDATE customers SET name = ${item.name}, phone = ${item.phone}, address = ${item.address ?? null},
+          kind = ${item.kind}::customer_kind, document_kind = ${item.documentKind}::fiscal_document_kind,
+          document_number = ${item.documentNumber}, contact_authorized = ${item.contactAuthorized},
+          profile_revision = profile_revision + 1
+        WHERE workshop_id = ${workshop}::uuid AND id = ${customer}::uuid
+        RETURNING id, name, phone, email, kind, address, document_kind AS "documentKind",
+          document_number AS "documentNumber", contact_authorized AS "contactAuthorized",
+          created_at AS "createdAt", profile_revision AS revision
+      `;
+      await tx.$queryRaw<unknown[]>`
+        INSERT INTO workshop_audit_events (workshop_id, actor_id, action, entity_id, changed_fields)
+        VALUES (${workshop}::uuid, ${user}::uuid, 'customer.profile_updated', ${customer}::uuid,
+          ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(changedFields)}::jsonb)))
+        RETURNING id
+      `;
+      return rows[0];
+    }, txOptions);
+    return c.json(updated);
+  }));
+
+  routes.get(`${path}/:customerId/email-change`, (c) => withSession(c, factory, async (db, user) => {
+    try {
+      return c.json(await new CustomerEmailChangeService(db).status(id(c, 'workshopId'), id(c, 'customerId'), user));
+    } catch (error) {
+      if (error instanceof CustomerEmailChangeError) return fail(error.status, error.message);
+      throw error;
+    }
+  }));
+
+  routes.post(`${path}/:customerId/email-change`, (c) => withSession(c, factory, async (db, user, frontend) => {
+    const workshop = id(c, 'workshopId');
+    const customer = id(c, 'customerId');
+    origin(c, frontend);
+    const parsed = customerEmailChangeSchema.safeParse(await body(c));
+    if (!parsed.success) return fail(400, 'Invalid email change');
+    const service = new CustomerEmailChangeService(db);
+    try {
+      const requested = await service.request(workshop, customer, user, parsed.data.newEmail);
+      const delivery = await deliverCustomerEmailChange(
+        service, () => new ZohoMail(readMailConfig(c.env), db), requested, parsed.data.newEmail,
+        frontend, (message) => console.warn(message),
+      );
+      return c.json({ status: 'pending', expiresAt: requested.expiresAt, ...delivery }, 201);
+    } catch (error) {
+      if (error instanceof CustomerEmailChangeError) return fail(error.status, error.message);
+      throw error;
+    }
   }));
 
   routes.get(`${path}/:customerId/measurements`, (c) => withSession(c, factory, async (db, user) => {

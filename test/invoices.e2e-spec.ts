@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { ConflictException } from '@nestjs/common';
 import { readConfiguration } from '../src/config.js';
@@ -9,6 +8,7 @@ import { InvoicesService } from '../src/invoices/invoices.service.js';
 import { PaymentKind, PaymentMethod } from '../src/payments/payments.schema.js';
 import { PaymentsService } from '../src/payments/payments.service.js';
 import { pdfText } from './pdf-text.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -24,7 +24,7 @@ databaseSuite('Administrative invoices and shared payments', () => {
   const subject = `invoice-test-${suffix}`;
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     database = new Database(readConfiguration());
     invoices = new InvoicesService(database);
     payments = new PaymentsService(database);
@@ -56,14 +56,7 @@ databaseSuite('Administrative invoices and shared payments', () => {
   });
 
   afterAll(async () => {
-    if (!database) return;
-    try {
-      if (workshopId) await database.pool.query('DELETE FROM order_payments WHERE workshop_id = $1', [workshopId]);
-      if (workshopId) await database.pool.query('DELETE FROM workshops WHERE id = $1', [workshopId]);
-      if (ownerId) await database.pool.query('DELETE FROM app_users WHERE id = $1', [ownerId]);
-    } finally {
-      await database.onModuleDestroy();
-    }
+    if (database) await database.onModuleDestroy();
   });
 
   it('links prior order payments, issues immutable invoices, and serializes invoice payment attempts', async () => {
@@ -213,7 +206,6 @@ databaseSuite('Administrative invoices and shared payments', () => {
     expect(ticket).not.toContain('Sello de la sastrería');
     expect(ticket).toContain('Servicio 60');
     expect(ticket).toContain('TOTAL GENERAL');
-    expect(ticket).toContain('EMITIDA');
     expect(ticket).not.toContain('Marca Actualizada');
     await expect(invoices.thermalTicket(workshopId, ownerId, current.id, qrUrl)).rejects.toThrow('drafts');
   });

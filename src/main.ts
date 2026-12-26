@@ -22,7 +22,18 @@ async function bootstrap() {
     '025_administrative_invoices.sql', '026_invoice_payment_links.sql', '027_invoice_issued_total_constraint.sql',
     '028_payment_reference.sql', '029_invoice_reissue_after_void.sql', '030_optional_invoice_tax.sql',
     '031_invoice_company_seal.sql', '032_customer_address.sql',
-    '033_workshop_commercial_name.sql', '034_catalog_laundry.sql', '035_order_quantity.sql',
+    '033_workshop_commercial_name.sql', '034_catalog_laundry.sql', '035_order_quantity.sql', '037_zoho_mail_tokens.sql',
+    '038_expenses_inventory.sql', '039_workshop_administrator_limits.sql', '040_customer_invitation_targets.sql', '041_customer_invitation_revocation.sql',
+    '042_customer_portal_suspension.sql', '043_customer_profile_revision.sql', '044_customer_email_changes.sql',
+    '045_workshop_employees.sql', '046_order_production_costs.sql', '047_invitation_delivery_and_revocation.sql',
+    '048_workshop_audit_events.sql',
+    '049_audit_tax_settings.sql',
+    '050_subscription_plan_catalog.sql',
+    '051_privacy_request_intake.sql',
+    '052_privacy_review_and_holds.sql',
+    '053_privacy_review_decisions.sql',
+    '054_privacy_approvals_conservation.sql',
+    '055_saas_subscription_engine.sql',
   ];
   const migration = await app.get(Database).pool.query(
     'SELECT COUNT(*)::int AS count FROM schema_migrations WHERE name = ANY($1)',
@@ -31,7 +42,8 @@ async function bootstrap() {
   if (migration.rows[0].count !== requiredMigrations.length) {
     throw new Error('Database migrations are required. Run npm run db:migrate.');
   }
-  await app.listen(config.port);
+  if (config.bindHost) await app.listen(config.port, config.bindHost);
+  else await app.listen(config.port);
   // The worker must remain stopped until late remote writes can be reconciled safely.
 }
 await bootstrap();

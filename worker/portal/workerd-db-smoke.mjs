@@ -24,7 +24,7 @@ try {
     '005_garment_catalog.sql', '006_catalog_revision.sql', '007_orders.sql', '010_customer_invitations.sql',
     '011_client_measurement_drafts.sql', '012_measurement_submissions.sql', '015_appointments.sql', '016_appointment_operations.sql',
     '017_calendar_connections.sql', '019_calendar_selection.sql', '020_calendar_sync_retry.sql',
-    '021_calendar_move.sql', '022_calendar_reconciliation.sql', '036_worker_rate_limits.sql']) {
+    '021_calendar_move.sql', '022_calendar_reconciliation.sql', '036_worker_rate_limits.sql', '041_customer_invitation_revocation.sql', '042_customer_portal_suspension.sql', '044_customer_email_changes.sql']) {
     await pool.query(await readFile(`migrations/${file}`, 'utf8'));
   }
   const user = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('synthetic','test@example.invalid','Synthetic') RETURNING id")).rows[0].id;

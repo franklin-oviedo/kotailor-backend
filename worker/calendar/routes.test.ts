@@ -23,9 +23,12 @@ const paths = [
   ['GET', '/calendar/google/callback?state=synthetic&code=synthetic'],
 ] as const;
 
-function fixture(authenticatedUntil = Date.now() + 60_000) {
+function fixture(authenticatedUntil = Date.now() + 60_000, writable = true) {
   const db = {
-    $queryRaw: vi.fn().mockResolvedValue([{ sess: { userId: workshop, authenticatedUntil } }]),
+    $queryRaw: vi.fn().mockImplementation(async (parts: TemplateStringsArray) =>
+      parts.join('').includes('workshop_subscription_can_write')
+        ? [{ writable }]
+        : [{ sess: { userId: workshop, authenticatedUntil } }]),
     $transaction: vi.fn(),
     $disconnect: vi.fn().mockResolvedValue(undefined),
   } satisfies Database;
@@ -67,5 +70,15 @@ describe('Calendar route protection and optional configuration', () => {
     } finally {
       logger.mockRestore();
     }
+  });
+
+  it('rejects Calendar writes when the subscription is read-only', async () => {
+    const { db, routes } = fixture(Date.now() + 60_000, false);
+    for (const [method, path] of paths.filter(([method]) => method === 'POST')) {
+      const response = await routes.request(path, { method, headers: { Cookie: cookie } }, env);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ message: 'Subscription is expired or read-only' });
+    }
+    expect(db.$transaction).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import PDFDocument from 'pdfkit';
 import { invoiceDisplayLabels, type InvoiceDisplayStatus } from './invoice-collection.js';
+import { formatDop } from '../documents/money.js';
 
 interface InvoicePdfData {
   number: number;
@@ -21,10 +22,9 @@ interface InvoicePdfData {
   voidReason: string | null;
 }
 
-const money = new Intl.NumberFormat('es-DO', { style: 'currency', currency: 'DOP' });
 const quantity = new Intl.NumberFormat('es-DO', { maximumFractionDigits: 3 });
 const val = (value: unknown) => typeof value === 'string' ? value : '';
-const price = (cents: number | null) => cents === null ? 'Sin calcular' : money.format(cents / 100);
+const price = (cents: number | null) => cents === null ? 'Sin calcular' : formatDop(cents);
 const logger = new Logger('InvoicePdf');
 
 export function invoicePdf(invoice: InvoicePdfData, taxLabel: string, logo: Buffer | null, seal: Buffer | null): Promise<Buffer> {

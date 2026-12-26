@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
@@ -7,10 +6,13 @@ import { AppModule } from '../src/app.module.js';
 import { CustomerAppointmentsController, WorkshopAppointmentsController } from '../src/appointments/appointments.controller.js';
 import { AppointmentsService } from '../src/appointments/appointments.service.js';
 import { GoogleIdentityProvider } from '../src/auth/google-identity.js';
+import { IdentityRepository } from '../src/auth/identity.repository.js';
 import { SessionGuard } from '../src/auth/session.guard.js';
 import { CONFIGURATION, readConfiguration, type Configuration } from '../src/config.js';
 import { Database } from '../src/database/database.js';
 import { configureHttp } from '../src/http.js';
+import { createSessionFixture } from './session-fixture.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -24,12 +26,12 @@ databaseSuite('Appointment HTTP endpoints', () => {
   const flow = { state: 'test-state', nonce: 'test-nonce', verifier: 'test-verifier', expiresAt: Date.now() + 600000 };
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     config = readConfiguration();
     const module = await Test.createTestingModule({
       imports: [AppModule],
       controllers: [WorkshopAppointmentsController, CustomerAppointmentsController],
-      providers: [AppointmentsService, SessionGuard],
+      providers: [AppointmentsService, IdentityRepository, SessionGuard],
     }).overrideProvider(GoogleIdentityProvider).useValue({
       begin: () => ({ flow, url: 'https://accounts.google.com/test' }),
       verify: async (code: string) => {
@@ -42,17 +44,12 @@ databaseSuite('Appointment HTTP endpoints', () => {
     configureHttp(app, module.get<Configuration>(CONFIGURATION));
     database = app.get(Database);
     await app.init();
+    await createSessionFixture(database, subjects.map((subject, index) => ({
+      subject, email: `${subject}@example.invalid`, name: ['owner', 'staff', 'customer', 'other'][index],
+    })));
   });
 
   afterAll(async () => {
-    if (database) {
-      if (workshops.length) await database.pool.query('DELETE FROM workshops WHERE id = ANY($1::uuid[])', [workshops]);
-      await database.pool.query(
-        `DELETE FROM sessions WHERE sess->>'userId' IN
-         (SELECT id::text FROM app_users WHERE google_subject = ANY($1::text[]))`, [subjects],
-      );
-      await database.pool.query('DELETE FROM app_users WHERE google_subject = ANY($1::text[])', [subjects]);
-    }
     if (app) await app.close();
   });
 

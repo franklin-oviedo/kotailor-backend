@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { Pool } from 'pg';
 import { readConfiguration } from '../src/config.js';
+import { isolatedTestDatabaseUrl } from './isolated-test-database.js';
 
 const databaseSuite = process.env.RUN_DB_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -14,7 +14,7 @@ databaseSuite('Appointment database constraints', () => {
   let customers: string[];
 
   beforeAll(async () => {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    process.env.DATABASE_URL = isolatedTestDatabaseUrl();
     pool = new Pool({ connectionString: readConfiguration().databaseUrl });
     const userRows = await pool.query<{ id: string }>(
       `INSERT INTO app_users (google_subject, email, display_name)
@@ -35,13 +35,7 @@ databaseSuite('Appointment database constraints', () => {
   });
 
   afterAll(async () => {
-    if (!pool) return;
-    try {
-      if (workshops.length) await pool.query('DELETE FROM workshops WHERE id = ANY($1::uuid[])', [workshops]);
-      await pool.query('DELETE FROM app_users WHERE google_subject = ANY($1::text[])', [subjects]);
-    } finally {
-      await pool.end();
-    }
+    if (pool) await pool.end();
   });
 
   it('prevents overlaps across workshops while allowing adjacent or cancelled appointments', async () => {

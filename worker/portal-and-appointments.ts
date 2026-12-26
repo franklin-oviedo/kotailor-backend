@@ -3,6 +3,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { appointmentRoutes } from './appointments/routes.js';
 import { defaultFactory, errorResponse, HttpError, type DatabaseFactory, type Env } from './internal/common.js';
 import { portalRoutes } from './portal/routes.js';
+import { privacyRequestRoutes } from './portal/privacy-requests.js';
 
 export function createPortalAndAppointmentRoutes(factory: DatabaseFactory = defaultFactory) {
   const routes = new Hono<Env>();
@@ -37,6 +38,7 @@ export function createPortalAndAppointmentRoutes(factory: DatabaseFactory = defa
     });
   });
   routes.route('/', portalRoutes(factory));
+  routes.route('/', privacyRequestRoutes(factory));
   routes.route('/', appointmentRoutes(factory));
   return routes;
 }

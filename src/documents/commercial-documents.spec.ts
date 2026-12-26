@@ -30,6 +30,8 @@ describe('Commercial document seal', () => {
     };
     const withSeal = await invoicePdf(invoice, 'Administrative invoice', null, seal);
     const operations = pdfOperations(withSeal);
+    expect(operations.join(' ')).toContain('DOP$6,000.00');
+    expect(operations.join(' ')).not.toContain('RD$');
     const totalIndex = operations.findIndex((operation) => operation.includes('TOTAL GENERAL'));
     const notesIndex = operations.findIndex((operation) => operation.includes('END OF NOTES'));
     const sealIndex = operations.findIndex((operation) => /^\/I\d+ Do$/.test(operation));
@@ -66,7 +68,7 @@ describe('Commercial document seal', () => {
     kind: 'invoice', title: 'Factura administrativa', number: 'TEST-1',
     date: new Date('2030-01-01T12:00:00Z'), user: 'Synthetic user',
     business: { tradeName: 'Synthetic workshop' }, customer: { name: 'Synthetic customer' },
-    logo: null, totals: [{ label: 'Total', value: 'RD$100.00', emphasis: true }],
+    logo: null, totals: [{ label: 'Total', value: 'DOP$100.00', emphasis: true }],
   };
 
   it('omits the seal from the invoice ticket and keeps its QR', async () => {

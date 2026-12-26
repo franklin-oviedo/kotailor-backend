@@ -27,10 +27,11 @@ try {
   }
   assert(ready, 'Isolated PostgreSQL did not start');
   for (const file of ['001_identity.sql', '002_clients.sql', '003_measurements.sql', '004_measurement_garments.sql',
-    '005_garment_catalog.sql', '006_catalog_revision.sql', '007_orders.sql', '015_appointments.sql',
+    '005_garment_catalog.sql', '006_catalog_revision.sql', '007_orders.sql', '010_customer_invitations.sql', '015_appointments.sql',
     '016_appointment_operations.sql', '017_calendar_connections.sql', '018_calendar_connection_epoch.sql',
     '019_calendar_selection.sql', '020_calendar_sync_retry.sql', '021_calendar_move.sql',
-    '022_calendar_reconciliation.sql', '023_calendar_move_retry.sql', '036_worker_rate_limits.sql']) {
+    '022_calendar_reconciliation.sql', '023_calendar_move_retry.sql', '036_worker_rate_limits.sql',
+    '037_zoho_mail_tokens.sql', '041_customer_invitation_revocation.sql', '042_customer_portal_suspension.sql']) {
     await pool.query(await readFile(`migrations/${file}`, 'utf8'));
   }
   const user = (await pool.query("INSERT INTO app_users (google_subject,email,display_name) VALUES ('synthetic','test@example.invalid','Synthetic') RETURNING id")).rows[0].id;
@@ -59,8 +60,28 @@ try {
   let eventFailure = false;
   const events = new Map();
   const writes = [];
+  let mailTokens = 0;
+  let mailFailure = false;
+  let mailConfirmationFailure = false;
+  const mailMessages = [];
   const google = async (request) => {
     const url = new URL(request.url);
+    if (url.href === 'https://accounts.zoho.com/oauth/v2/token') {
+      mailTokens++;
+      const body = new URLSearchParams(await request.text());
+      assert.equal(body.get('refresh_token'), 'synthetic-mail-refresh');
+      return Response.json({ access_token: 'synthetic-mail-access', expires_in: 3600 });
+    }
+    if (url.href === 'https://mail.zoho.com/api/accounts/12345/messages') {
+      assert.equal(request.headers.get('authorization'), 'Zoho-oauthtoken synthetic-mail-access');
+      if (mailFailure) return Response.json({ status: { code: mailFailure } }, { status: mailFailure });
+      const message = await request.json();
+      if (mailConfirmationFailure && message.toAddress === 'person@example.invalid') {
+        return Response.json({ status: { code: 503 } }, { status: 503 });
+      }
+      mailMessages.push(message);
+      return Response.json({ status: { code: 200 } });
+    }
     if (url.href === 'https://www.googleapis.com/oauth2/v3/certs') return Response.json({ keys: [jwk] });
     if (url.href === 'https://oauth2.googleapis.com/token') {
       const body = new URLSearchParams(await request.text());
@@ -157,6 +178,12 @@ try {
       CALENDAR_TOKEN_KEY: key.toString('base64url'),
       GOOGLE_CLIENT_ID: 'synthetic', GOOGLE_CLIENT_SECRET: 'synthetic', SESSION_SECRET: secret,
       DATABASE_URL: 'postgres://synthetic:synthetic@db.prisma.io:5432/postgres?sslmode=require',
+      ZOHO_ACCOUNTS_DOMAIN: 'https://accounts.zoho.com', ZOHO_API_DOMAIN: 'https://mail.zoho.com',
+      ZOHO_MAIL_ACCOUNT_ID: '12345', ZOHO_MAIL_FROM: 'sender@example.invalid',
+      ZOHO_MAIL_CONFIRMATION_FROM: 'noreply@example.invalid',
+      ZOHO_MAIL_TO: 'recipient@example.invalid', ZOHO_MAIL_CACHE_KEY: key.toString('base64url'),
+      ZOHO_CLIENT_ID: 'synthetic-mail-client', ZOHO_CLIENT_SECRET: 'synthetic-mail-secret',
+      ZOHO_REFRESH_TOKEN: 'synthetic-mail-refresh',
     },
     outboundService: async (request) => {
       if (new URL(request.url).hostname !== 'db.prisma.io') return google(request);
@@ -226,6 +253,46 @@ try {
     assert.equal(response.headers.get('cache-control'), 'no-store');
     return response;
   };
+  const accessRequest = { kind: 'access', workshopName: 'Taller de prueba', contactName: 'Persona Prueba',
+    email: 'person@example.invalid', phone: '809-555-0101', address: 'Calle de prueba 1' };
+  const informationRequest = { kind: 'information', contactName: 'Persona Prueba',
+    email: 'person@example.invalid', phone: '809-555-0101', message: 'Deseo información' };
+  await expectStatus(await call('/api/public/requests', 'POST', accessRequest, '', 'https://attacker.invalid'), 403);
+  await expectStatus(await call('/api/public/requests', 'POST', { ...informationRequest, phone: '' }, ''), 400);
+  const mailResponses = await Promise.all([
+    call('/api/public/requests', 'POST', accessRequest, ''),
+    call('/api/public/requests', 'POST', informationRequest, ''),
+  ]);
+  for (const response of mailResponses) {
+    await expectStatus(response, 201);
+    assert.deepEqual(await response.json(), { sent: true, confirmationSent: true });
+  }
+  assert.equal(mailTokens, 1, 'Concurrent requests must share one OAuth refresh');
+  assert.equal(mailMessages.length, 4);
+  assert(mailMessages.every((message) => message.mailFormat === 'html'));
+  assert(mailMessages.filter((message) => message.toAddress === 'person@example.invalid')
+    .every((message) => message.subject === 'Hemos recibido tu solicitud | KOTAILOR'));
+  assert(mailMessages.filter((message) => message.toAddress === 'recipient@example.invalid')
+    .every((message) => message.subject === 'Nueva solicitud de KOTAILOR | Persona Prueba'));
+  assert(mailMessages.some((message) => message.content.includes(accessRequest.address)));
+  assert(mailMessages.some((message) => message.content.includes(informationRequest.message)));
+  assert.equal(mailMessages.filter((message) => message.toAddress === 'person@example.invalid').length, 2);
+  assert(mailMessages.filter((message) => message.toAddress === 'person@example.invalid')
+    .every((message) => message.fromAddress === 'noreply@example.invalid' &&
+      message.content.includes('Plataforma de gestión para sastrerías') && !message.attachments));
+  mailConfirmationFailure = true;
+  const partial = await expectStatus(await call('/api/public/requests', 'POST', informationRequest, ''), 202);
+  assert.deepEqual(await partial.json(), { sent: true, confirmationSent: false });
+  mailConfirmationFailure = false;
+  const cachedMailToken = (await pool.query('SELECT encrypted_token FROM zoho_mail_tokens')).rows[0].encrypted_token;
+  assert(!cachedMailToken.includes(Buffer.from('synthetic-mail-access')));
+  mailFailure = 503;
+  await expectStatus(await call('/api/public/requests', 'POST', informationRequest, ''), 503);
+  mailFailure = 401;
+  await expectStatus(await call('/api/public/requests', 'POST', informationRequest, ''), 503);
+  mailFailure = false;
+  await expectStatus(await call('/api/public/requests', 'POST', informationRequest, ''), 201);
+  assert.equal(mailTokens, 2, 'An invalidated access token must be refreshed');
   const root = `/api/workshops/${workshop}/calendar`;
   const callback = (state, extra = 'code=synthetic-code') => `/api/calendar/google/callback?state=${state}&${extra}`;
   const begin = async () => {

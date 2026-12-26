@@ -2,6 +2,7 @@ import { BadRequestException, Inject, NotFoundException, Injectable } from '@nes
 import { Database } from '../database/database.js';
 import { invoiceCollectionCounts, invoiceCollectionJoin } from '../invoices/invoice-collection.js';
 import { executiveReportQuerySchema } from './reports.schema.js';
+import { productionReport, productionReportSql, type ProductionReport } from './production-report.js';
 
 export interface MonthlyReport {
   month: string;
@@ -59,6 +60,7 @@ export interface ExecutiveReport {
   topCustomers: CustomerReport[];
   topProducts: ProductReport[];
   inventoryCritical: null;
+  production: ProductionReport;
 }
 
 @Injectable()
@@ -80,7 +82,7 @@ export class ReportsService {
     if (!access.rowCount) throw new NotFoundException('Workshop or customer not found');
 
     const values = [workshopId, filters.from, filters.to, filters.customerId ?? null, filters.status ?? null];
-    const [summary, monthly, statuses, customers, products] = await Promise.all([
+    const [summary, monthly, statuses, customers, products, production] = await Promise.all([
       this.database.pool.query(
         `WITH selected_orders AS MATERIALIZED (
            SELECT o.id, o.customer_id, o.customer_name, o.catalog_name, o.status,
@@ -246,6 +248,7 @@ export class ReportsService {
          GROUP BY o.catalog_name ORDER BY orders DESC, "salesCents" DESC, name LIMIT 5`,
         values,
       ),
+      this.database.pool.query(productionReportSql, values),
     ]);
 
     return {
@@ -255,6 +258,7 @@ export class ReportsService {
       topCustomers: customers.rows as CustomerReport[],
       topProducts: products.rows as ProductReport[],
       inventoryCritical: null,
+      production: productionReport(production.rows[0]),
     };
   }
 }

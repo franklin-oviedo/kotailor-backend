@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Miniflare, convertV4MiniflareOptions, WebSocketPair, Response as MiniflareResponse } from 'miniflare';
@@ -11,18 +11,29 @@ let container;
 let pool;
 let worker;
 try {
-  container = execFileSync('docker', [
-    'run', '--pull=never', '--rm', '-d', '--name', name,
-    '-e', 'POSTGRES_HOST_AUTH_METHOD=trust', '-p', '127.0.0.1::5432', 'postgres:17-alpine',
-  ], { encoding: 'utf8' }).trim();
-  const port = Number(execFileSync('docker', ['port', container, '5432/tcp'], { encoding: 'utf8' }).trim().split(':').pop());
-  pool = new pg.Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', max: 12 });
+  const existingDatabase = process.env.KOTAILOR_TEST_DATABASE;
+  if (existingDatabase) {
+    assert.match(existingDatabase, /^kotailor_invitation_test_[a-f0-9]{32}$/);
+    pool = new pg.Pool({ database: existingDatabase, max: 12 });
+  } else {
+    container = execFileSync('docker', [
+      'run', '--pull=never', '--rm', '-d', '--name', name,
+      '-e', 'POSTGRES_HOST_AUTH_METHOD=trust', '-p', '127.0.0.1::5432', 'postgres:17-alpine',
+    ], { encoding: 'utf8' }).trim();
+    const port = Number(execFileSync('docker', ['port', container, '5432/tcp'], { encoding: 'utf8' }).trim().split(':').pop());
+    pool = new pg.Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', max: 12 });
+  }
   let ready = false;
   for (let attempt = 0; attempt < 30; attempt++) {
     try { await pool.query('SELECT 1'); ready = true; break; } catch { await delay(500); }
   }
   assert(ready, 'Isolated PostgreSQL did not start');
-  for (const migration of ['001_identity.sql', '002_clients.sql', '009_administrator_invitations.sql', '010_customer_invitations.sql', '036_worker_rate_limits.sql']) {
+  if (existingDatabase) {
+    const existing = await pool.query(`SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','S','f') LIMIT 1`);
+    assert.equal(existing.rowCount, 0, 'The invitation test database must be empty');
+  }
+  for (const migration of ['001_identity.sql', '002_clients.sql', '009_administrator_invitations.sql', '010_customer_invitations.sql', '036_worker_rate_limits.sql', '039_workshop_administrator_limits.sql', '040_customer_invitation_targets.sql', '041_customer_invitation_revocation.sql', '042_customer_portal_suspension.sql', '044_customer_email_changes.sql', '047_invitation_delivery_and_revocation.sql']) {
     await pool.query(await readFile(`migrations/${migration}`, 'utf8'));
   }
 
@@ -34,15 +45,15 @@ try {
   const recipient = await user('recipient@example.invalid');
   await pool.query('INSERT INTO platform_administrators (user_id) VALUES ($1)', [issuer]);
   const secret = 'synthetic-session-secret-over-32-characters';
-  const makeCookie = async (userId) => {
+  const makeCookie = async (userId, pendingInvitation, authDestination = 'workshop') => {
     const sid = randomBytes(24).toString('base64url');
     await pool.query('INSERT INTO sessions (sid,sess,expire) VALUES ($1,$2,now()+interval \'8 hours\')',
-      [sid, JSON.stringify({ userId, authenticatedUntil: Date.now() + 8 * 60 * 60 * 1000 })]);
+      [sid, JSON.stringify({ userId, pendingInvitation, authDestination, authenticatedUntil: Date.now() + 8 * 60 * 60 * 1000 })]);
     const signature = createHmac('sha256', secret).update(sid).digest('base64').replace(/=+$/, '');
     return `kotailor.sid=${encodeURIComponent(`s:${sid}.${signature}`)}`;
   };
   const issuerCookie = await makeCookie(issuer);
-  const recipientCookie = await makeCookie(recipient);
+  const tokenHash = (token) => createHash('sha256').update(token).digest('hex');
   const framesFor = (result, isExec) => isExec ? [
     { columns: [{ name: 'rowsAffected', typeOid: 20 }] },
     { values: [String(result.rowCount ?? 0)] },
@@ -131,7 +142,20 @@ try {
   const issued = await call('/api/admin/invitations', 'POST', issuerCookie,
     { kind: 'authorize_creator', email: 'recipient@example.invalid' });
   assert.equal(issued.status, 201);
-  const token = new URL((await issued.json()).link).hash.slice(1);
+  const firstInvitation = await issued.json();
+  const resent = await call(`/api/admin/invitations/${firstInvitation.id}/resend`, 'POST', issuerCookie, {});
+  assert.equal(resent.status, 201);
+  const renewed = await resent.json();
+  const token = new URL(renewed.link).hash.slice(1);
+  const platformHistory = await call('/api/admin/invitations?status=pending&pageSize=10', 'GET', issuerCookie);
+  assert.equal(platformHistory.status, 200);
+  assert((await platformHistory.json()).invitations.some((item) => item.id === renewed.id && item.delivery === 'not_confirmed'));
+  const revokedHistory = await call('/api/admin/invitations?status=revoked&pageSize=10', 'GET', issuerCookie);
+  assert.equal(revokedHistory.status, 200);
+  assert((await revokedHistory.json()).invitations.some((item) => item.id === firstInvitation.id && item.status === 'revoked'));
+  assert.equal((await call('/api/invitations/stage', 'POST', issuerCookie,
+    { token: new URL(firstInvitation.link).hash.slice(1) })).status, 400);
+  const recipientCookie = await makeCookie(recipient, tokenHash(token));
   assert.equal((await call('/api/invitations/stage', 'POST', recipientCookie, { token })).status, 201);
   assert.equal((await call('/api/invitations/accept', 'POST', recipientCookie, {})).status, 201);
   const attempts = await Promise.all([
@@ -143,34 +167,42 @@ try {
   const workshopId = createdWorkshop.id;
   const grants = await pool.query('SELECT 1 FROM workshop_creation_grants WHERE user_id = $1 AND used_at IS NOT NULL', [recipient]);
   assert.equal(grants.rowCount, 1);
-  const customerId = await user('customer@example.invalid');
-  const customerCookie = await makeCookie(customerId);
+  const customerUserId = await user('customer@example.invalid');
+  const customerId = (await pool.query(
+    `INSERT INTO customers (workshop_id,name,phone,email,kind)
+     VALUES ($1,'Synthetic Customer','8095550100','customer@example.invalid','person') RETURNING id`, [workshopId],
+  )).rows[0].id;
   const customerIssue = await call(`/api/workshops/${workshopId}/customer-invitations`, 'POST', recipientCookie,
-    { email: 'customer@example.invalid' });
+    { customerId });
   assert.equal(customerIssue.status, 201);
   const customerToken = new URL((await customerIssue.json()).link).hash.slice(1);
+  const customerCookie = await makeCookie(customerUserId, tokenHash(customerToken), 'client_portal');
   assert.equal((await call('/api/invitations/stage', 'POST', customerCookie, { token: customerToken })).status, 201);
   const pending = await call('/api/invitations/pending', 'GET', customerCookie);
   assert.equal(pending.status, 200);
   assert.equal((await pending.json()).kind, 'customer');
-  const customerAccepted = await call('/api/invitations/accept', 'POST', customerCookie,
-    { choice: 'new', name: 'Synthetic Customer', phone: '8095550100' });
+  const customerAccepted = await call('/api/invitations/accept', 'POST', customerCookie, {});
   assert.equal(customerAccepted.status, 201);
   assert.equal((await customerAccepted.json()).workshopId, workshopId);
   assert.equal((await pool.query('SELECT 1 FROM customer_account_links WHERE workshop_id = $1 AND user_id = $2',
-    [workshopId, customerId])).rowCount, 1);
-  assert.equal((await call('/api/invitations/stage', 'POST', customerCookie, { token: customerToken })).status, 201);
-  assert.equal((await call('/api/invitations/accept', 'POST', customerCookie, {})).status, 201);
+    [workshopId, customerUserId])).rowCount, 1);
+  assert.equal((await pool.query('SELECT 1 FROM workshop_memberships WHERE user_id = $1', [customerUserId])).rowCount, 0);
+  assert.equal((await call('/api/invitations/stage', 'POST', customerCookie, { token: customerToken })).status, 400);
+  assert.equal((await call('/api/invitations/accept', 'POST', customerCookie, {})).status, 403);
+  const history = await call(`/api/workshops/${workshopId}/invitations?kind=customer&status=accepted&pageSize=10`,
+    'GET', recipientCookie);
+  assert.equal(history.status, 200);
+  assert.equal((await history.json()).invitations[0].status, 'accepted');
 
   const guestId = await user('guest@example.invalid');
-  const guestCookie = await makeCookie(guestId);
   const ownerIssue = await call(`/api/workshops/${workshopId}/administrator-invitations`, 'POST', recipientCookie,
     { kind: 'authorize_creator', email: 'guest@example.invalid' });
   assert.equal(ownerIssue.status, 201);
   const ownerToken = new URL((await ownerIssue.json()).link).hash.slice(1);
+  const guestCookie = await makeCookie(guestId, tokenHash(ownerToken));
   assert.equal((await call('/api/invitations/stage', 'POST', guestCookie, { token: ownerToken })).status, 201);
   await pool.query("UPDATE workshop_memberships SET role = 'staff' WHERE workshop_id = $1 AND user_id = $2", [workshopId, recipient]);
-  assert.equal((await call('/api/invitations/accept', 'POST', guestCookie, {})).status, 403);
+  assert.equal((await call('/api/invitations/accept', 'POST', guestCookie, {})).status, 401);
   await pool.query("UPDATE workshop_memberships SET role = 'owner' WHERE workshop_id = $1 AND user_id = $2", [workshopId, recipient]);
   assert.equal((await call('/api/invitations/accept', 'POST', guestCookie, {})).status, 201);
   const membership = await pool.query('SELECT role FROM workshop_memberships WHERE workshop_id = $1 AND user_id = $2',
